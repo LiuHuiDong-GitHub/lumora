@@ -1,0 +1,938 @@
+import Foundation
+import Observation
+import PDFKit
+
+@MainActor
+@Observable
+public final class ReaderState {
+    /// Single source of truth shared by the window and the AppKit menu bridge.
+    public static let shared = ReaderState()
+
+    // MARK: Document
+    public private(set) var pdfService: PDFKitDocumentService?
+    public private(set) var pdfInfo: PDFDocumentInfo
+    public private(set) var outline: [OutlineItem] = []
+    public private(set) var isScanned = false
+    public private(set) var isLoadingDocument = false
+    public private(set) var isOutlineLoading = false
+    public private(set) var ocrStatus: OcrStatus = .idle
+    public var hasDocument: Bool { pdfService?.document != nil }
+    public var pageCount: Int { pdfInfo.pageCount }
+
+    // MARK: Navigation
+    public private(set) var currentPage = 1
+    public private(set) var navigation: PageNavRequest?
+    public private(set) var displayTick = 0
+
+    // MARK: Appearance
+    public var theme: BackgroundTheme = .glass
+    public var sidebarVisible = true
+    public var sidebarTab: SidebarTab = .outline
+    public private(set) var zoomScale: Double = 1.0
+
+    // MARK: Tools
+    public var activeTool: ActiveTool = .none
+    public private(set) var visibleTools: Set<ActiveTool> = [.draw, .text, .eraser]
+
+    /// Ink color (persisted) — right-click the ink tool to pick red/green/blue.
+    public var drawColorHex: String = "#FF3B30" {
+        didSet { UserDefaults.standard.set(drawColorHex, forKey: "tool.drawColorHex") }
+    }
+    public var drawLineWidth: Double = 2.5
+
+    /// Text tool color (black/blue/red/white) and size — persisted across uses.
+    public var textColorHex: String = "#000000" {
+        didSet { UserDefaults.standard.set(textColorHex, forKey: "tool.textColorHex") }
+    }
+    public var textSize: Double = 16 {
+        didSet { UserDefaults.standard.set(textSize, forKey: "tool.textSize") }
+    }
+
+    // MARK: Annotations / notes / bookmarks
+    public var annotations: [Annotation] = []
+    public var notes: [Note] = []
+    public var bookmarks: [Bookmark] = []
+    public var selectedAnnotationID: String?
+    public var editingNoteAnnotationID: String?
+
+    // MARK: Search
+    public var searchText = ""
+    public var searchScope: SearchScope = .allPages
+    public var searchResults: [SearchResult] = []
+
+    // MARK: OCR full-text (scanned-PDF search)
+    /// 0-based page index → recognized text (cached on disk by `OCRTextService`).
+    public private(set) var ocrTextByPage: [Int: String] = [:]
+    public private(set) var isOcrIndexing = false
+    public private(set) var ocrIndexProgress: Double = 0
+    private var ocrIndexToken: OCRCancelToken?
+
+    // MARK: AI
+    public var aiPanelMode: AiPanelMode = .collapsed
+    public var conversations: [AIConversation] = []
+    public var currentConversationID: String?
+    public var isAiStreaming = false
+    public var streamingMessageID: String?
+    public var quotedAnnotationText: String?
+    public var quotedAnnotationImage: PlatformImage?
+    public var quotedAnnotationLabel: String?
+    public var isRecording = false
+
+    // MARK: Persistence
+    public var notesFileURL: URL?
+    /// Any change flips this true; the setter schedules a debounced auto-save
+    /// to `~/Library/Application Support/Lumora/Notes/` when a file is open.
+    public var isDirty = false {
+        didSet { if isDirty { scheduleAutosave() } }
+    }
+
+    @ObservationIgnored private var autosaveTask: Task<Void, Never>?
+
+    private init() {
+        pdfInfo = PDFDocumentInfo(fileName: "", fileURL: nil, pageCount: 0,
+                                  isScanned: false, fileSize: 0)
+
+        let defaults = UserDefaults.standard
+        if let ink = defaults.string(forKey: "tool.drawColorHex") { drawColorHex = ink }
+        if let text = defaults.string(forKey: "tool.textColorHex") { textColorHex = text }
+        let size = defaults.double(forKey: "tool.textSize")
+        if size >= 8, size <= 72 { textSize = size }
+    }
+
+    // MARK: - Document lifecycle
+
+    public func open(url: URL) {
+        // Flush any pending auto-save for the currently open document first, so
+        // switching files never writes the new state under the old key.
+        flushAutosave()
+        // A brand-new PDF (never recorded before) starts with the sidebar
+        // expanded; a previously opened (historical) PDF starts hidden.
+        let isFirstOpen = !RecentDocuments.shared.isKnown(url)
+        RecentDocuments.shared.record(url)
+        // Show the loading state immediately and do the heavy PDFDocument parse,
+        // scanned-detection and outline build OFF the main thread.
+        isLoadingDocument = true
+        isOutlineLoading = false
+        pdfService = nil
+        pdfInfo = PDFDocumentInfo(fileName: url.lastPathComponent, fileURL: url.path,
+                                  pageCount: 0, isScanned: false, fileSize: 0)
+        outline = []
+        isScanned = false
+        currentPage = 1
+        zoomScale = 1.0
+        sidebarVisible = isFirstOpen
+        annotations = []; notes = []; bookmarks = []
+        selectedAnnotationID = nil
+        isDirty = false
+        searchText = ""; searchResults = []
+        ocrTextByPage = [:]; isOcrIndexing = false; ocrIndexProgress = 0
+        ocrIndexToken?.cancel(); ocrIndexToken = nil
+        aiPanelMode = .collapsed
+        conversations = []; currentConversationID = nil
+        quotedAnnotationText = nil
+        SpeechService.shared.stop()
+        ThumbnailProvider.shared.clear()
+        StudyGuideCenter.shared.documentClosed()
+
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+
+        Task.detached(priority: .userInitiated) {
+            let service = PDFKitDocumentService()
+            let ok = service.load(url: url)
+            let scanned = ok ? service.isScanned() : false
+            await MainActor.run {
+                guard ok, let doc = service.document else {
+                    ReaderState.shared.isLoadingDocument = false
+                    return
+                }
+                let st = ReaderState.shared
+                st.pdfService = service
+                st.pdfInfo = PDFDocumentInfo(fileName: url.lastPathComponent,
+                                             fileURL: url.path,
+                                             pageCount: doc.pageCount,
+                                             isScanned: scanned,
+                                             fileSize: size)
+                st.isScanned = scanned
+                st.currentPage = 1
+                st.navigation = PageNavRequest(page: 1)
+                st.isLoadingDocument = false
+                // Restore previously auto-saved work (notes, annotations,
+                // bookmarks, outline, AI chats) if this PDF was opened before.
+                if let saved = NotesRepository.shared.load(for: url) {
+                    st.applyNotesFile(saved)
+                    st.notesFileURL = NotesRepository.shared.url(for: url)
+                    if scanned { st.startOcr(regenerateOutline: false) }
+                    st.refreshStudyGuide()
+                } else if scanned {
+                    st.startOcr()
+                } else {
+                    st.isOutlineLoading = true
+                    Task.detached(priority: .utility) {
+                        let items = service.buildOutline()
+                        await MainActor.run {
+                            let s = ReaderState.shared
+                            s.outline = items
+                            s.isOutlineLoading = false
+                            s.refreshStudyGuide()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    public func closeDocument() {
+        // Persist any pending edits before wiping the in-memory state.
+        flushAutosave()
+        pdfService = nil
+        pdfInfo = PDFDocumentInfo(fileName: "", fileURL: nil, pageCount: 0,
+                                  isScanned: false, fileSize: 0)
+        outline = []
+        isScanned = false
+        currentPage = 1
+        zoomScale = 1.0
+        navigation = PageNavRequest(page: 1)
+        annotations = []; notes = []; bookmarks = []
+        selectedAnnotationID = nil
+        ocrStatus = .idle
+        ocrTextByPage = [:]; isOcrIndexing = false; ocrIndexProgress = 0
+        ocrIndexToken?.cancel(); ocrIndexToken = nil
+        aiPanelMode = .collapsed
+        isDirty = false
+        displayDocument = nil
+        virtualPages = []
+        onVirtualPage = false
+        StudyGuideCenter.shared.documentClosed()
+    }
+
+    public func loadSample() {
+        guard let data = SampleDocumentFactory.makePDF(pageCount: 8),
+              let doc = PDFDocument(data: data) else { return }
+        let service = PDFKitDocumentService()
+        service.document = doc
+        pdfService = service
+        pdfInfo = PDFDocumentInfo(fileName: "Lumora 示例文档.pdf", fileURL: nil,
+                                  pageCount: doc.pageCount, isScanned: false,
+                                  fileSize: Int64(data.count))
+        outline = ReaderState.sampleOutline
+        isScanned = false
+        currentPage = 1
+        zoomScale = 1.0
+        navigation = PageNavRequest(page: 1)
+        annotations = []; notes = []; bookmarks = []
+        selectedAnnotationID = nil
+        isDirty = false
+        seedSampleData()
+    }
+
+    private func seedSampleData() {
+        let now = ISO8601DateFormatter().string(from: Date())
+        notes = [Note(pageNumber: 2, annotationId: nil,
+                      content: "机器学习本质上是从数据中自动提取规律。",
+                      source: .keyboard, createdAt: now, updatedAt: now)]
+        bookmarks = [Bookmark(pageNumber: 3, title: "监督学习", createdAt: now)]
+        updateOutlineMarkers()
+    }
+
+    // MARK: - AI 导学
+
+    /// Compact snapshot (filename + outline + a few first-chapter pages) that
+    /// the detection / generation / report agents read from.
+    public func makeStudyContext() -> StudyBookContext {
+        let firstChapterPage = outline.first?.pageNumber ?? 1
+        var lines: [String] = []
+        func walk(_ items: [OutlineItem], _ depth: Int) {
+            for it in items {
+                lines.append(String(repeating: "  ", count: min(depth, 2)) + "\(it.title)（p\(it.pageNumber)）")
+                walk(it.children, depth + 1)
+            }
+        }
+        walk(outline, 0)
+
+        var sample = ""
+        if let doc = pdfService?.document {
+            let start = max(0, firstChapterPage - 1)
+            let end = min(doc.pageCount, start + 3)
+            if start < end {
+                var chunks: [String] = []
+                for idx in start..<end {
+                    if let t = ocrTextByPage[idx], !t.isEmpty { chunks.append(t) }
+                    else if let s = doc.page(at: idx)?.string, !s.isEmpty { chunks.append(s) }
+                }
+                sample = chunks.joined(separator: "\n")
+            }
+        }
+        return StudyBookContext(fileName: pdfInfo.fileName, pageCount: pageCount,
+                                isScanned: isScanned, firstChapterPage: firstChapterPage,
+                                outlineLines: lines, sampleText: sample)
+    }
+
+    /// Called whenever a document becomes ready (or newly ready). Loads any
+    /// saved deck and, when the outline is known, starts math-book detection.
+    public func refreshStudyGuide() {
+        guard let path = pdfInfo.fileURL else { return }
+        let url = URL(fileURLWithPath: path)
+        StudyGuideCenter.shared.documentOpened(pdfURL: url,
+                                               firstChapterPage: outline.first?.pageNumber ?? 1)
+        rebuildDisplayDocument()
+        beginStudyDetectionIfReady()
+    }
+
+    /// Detection waits for the outline (and, for scanned PDFs, the OCR TOC).
+    public func beginStudyDetectionIfReady() {
+        guard hasDocument, !isOutlineLoading, !outline.isEmpty else { return }
+        if isScanned && ocrStatus != .done { return }
+        StudyGuideCenter.shared.detectIfNeeded(context: makeStudyContext())
+    }
+
+    // MARK: - Virtual study pages (injected into the PDF page flow)
+    //
+    // The original PDF file is never modified. We build an in-memory *display*
+    // document that inserts blank pages before the first chapter; the study
+    // cards are rendered on top of those blank pages, so the questions behave
+    // like real pages in the continuous scroll.
+
+    public private(set) var displayDocument: PDFDocument?
+    /// Each virtual page holds one or more card ids (rendered compactly).
+    public private(set) var virtualPages: [[String]] = []
+    /// 0-based display index where the first virtual page sits.
+    public private(set) var virtualInsertIndex: Int = 0
+    public private(set) var onVirtualPage = false
+    /// Logical page size (points) used to scale cards like PDF text.
+    public private(set) var virtualPageSize = CGSize(width: 612, height: 792)
+
+    public var hasVirtualPages: Bool { !virtualPages.isEmpty }
+    public var virtualPageCount: Int { virtualPages.count }
+
+    /// Real PDF page (1-based) → 0-based display index (accounts for inserted pages).
+    public func displayIndex(forPDFPage page: Int) -> Int {
+        let p = max(1, page)
+        guard hasVirtualPages else { return p - 1 }
+        return p <= virtualInsertIndex ? p - 1 : p - 1 + virtualPageCount
+    }
+
+    /// 0-based display index → real PDF page (nil when it is a virtual page).
+    public func pdfPage(forDisplayIndex d: Int) -> Int? {
+        guard d >= 0 else { return nil }
+        guard hasVirtualPages else { return d + 1 }
+        if d < virtualInsertIndex { return d + 1 }
+        if d < virtualInsertIndex + virtualPageCount { return nil }
+        return d - virtualPageCount + 1
+    }
+
+    public func virtualPageIndex(forDisplayIndex d: Int) -> Int? {
+        guard hasVirtualPages, d >= virtualInsertIndex,
+              d < virtualInsertIndex + virtualPageCount else { return nil }
+        return d - virtualInsertIndex
+    }
+
+    public func virtualPageIndex(containing cardID: String) -> Int? {
+        virtualPages.firstIndex { $0.contains(cardID) }
+    }
+
+    /// The virtual page holding the next unanswered question (or report).
+    public func nearestUnansweredVirtualPageIndex() -> Int {
+        if let doc = StudyGuideCenter.shared.doc {
+            if let id = doc.cards.first(where: { $0.kind == .question && $0.answer.state == .unanswered })?.id,
+               let pi = virtualPageIndex(containing: id) { return pi }
+            if let id = doc.cards.first(where: { $0.kind == .report })?.id,
+               let pi = virtualPageIndex(containing: id) { return pi }
+        }
+        return 0
+    }
+
+    /// Called by the PDF surface when the visible page changes.
+    public func syncDisplayPage(_ d: Int) {
+        if virtualPageIndex(forDisplayIndex: d) != nil {
+            onVirtualPage = true
+            let first = outline.first?.pageNumber ?? 1
+            if currentPage != first { currentPage = first }
+        } else if let p = pdfPage(forDisplayIndex: d) {
+            onVirtualPage = false
+            if currentPage != p { currentPage = p }
+        }
+    }
+
+    public func navigate(toVirtualPage index: Int) {
+        guard index >= 0, index < virtualPageCount else { return }
+        let d = virtualInsertIndex + index
+        let fallback = outline.first?.pageNumber ?? 1
+        navigation = PageNavRequest(page: fallback, displayPage: d)
+    }
+
+    /// Rebuild the in-memory display document from the current study deck.
+    public func rebuildDisplayDocument() {
+        guard let original = pdfService?.document else {
+            displayDocument = nil; virtualPages = []; onVirtualPage = false; return
+        }
+        let cards = StudyGuideCenter.shared.doc?.cards ?? []
+        let firstChapter = max(1, outline.first?.pageNumber ?? 1)
+
+        // Group cards into compact pages: preStudy → questions (3 per page) → report.
+        var groups: [[String]] = []
+        for c in cards where c.kind == .preStudy { groups.append([c.id]) }
+        let questions = cards.filter { $0.kind == .question }
+        let perPage = 3
+        var qi = 0
+        while qi < questions.count {
+            groups.append(questions[qi..<min(qi + perPage, questions.count)].map { $0.id })
+            qi += perPage
+        }
+        for c in cards where c.kind == .report { groups.append([c.id]) }
+
+        if groups.isEmpty {
+            virtualPages = []
+            virtualInsertIndex = max(0, firstChapter - 1)
+            displayDocument = original
+            return
+        }
+        let insertAt = max(0, min(firstChapter - 1, original.pageCount))
+        let size = original.page(at: max(0, insertAt - 1))?.bounds(for: .mediaBox).size
+            ?? CGSize(width: 612, height: 792)
+        virtualPageSize = size
+
+        let aug = PDFDocument()
+        var di = 0
+        for j in 0..<insertAt {
+            if let p = original.page(at: j) { aug.insert(p, at: di); di += 1 }
+        }
+        for _ in groups {
+            if let blank = ReaderState.makeBlankPage(size: size) { aug.insert(blank, at: di); di += 1 }
+        }
+        for j in insertAt..<original.pageCount {
+            if let p = original.page(at: j) { aug.insert(p, at: di); di += 1 }
+        }
+        virtualInsertIndex = insertAt
+        virtualPages = groups
+        displayDocument = aug
+    }
+
+    /// A blank white page sized like the book's pages.
+    static func makeBlankPage(size: CGSize) -> PDFPage? {
+        let data = NSMutableData()
+        guard let consumer = CGDataConsumer(data: data as CFMutableData) else { return nil }
+        var box = CGRect(origin: .zero, size: size)
+        guard let ctx = CGContext(consumer: consumer, mediaBox: &box, nil) else { return nil }
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(box)
+        ctx.endPDFPage()
+        ctx.closePDF()
+        return PDFDocument(data: data as Data)?.page(at: 0)
+    }
+
+    // MARK: - Outline (real entries + AI 导学 virtual entries)
+
+    /// Sidebar outline: synthetic AI 导学 entries prepended before chapter 1.
+    public var displayOutline: [OutlineItem] {
+        var items: [OutlineItem] = []
+        guard hasVirtualPages else { return outline }
+        let doc = StudyGuideCenter.shared.doc
+        let firstPage = outline.first?.pageNumber ?? 1
+
+        items.append(OutlineItem(id: "ai-study-assessment",
+                                 title: "章节前 · 数学能力评估",
+                                 level: 0, pageNumber: firstPage,
+                                 hasBookmark: false, hasNote: false,
+                                 virtualPage: nearestUnansweredVirtualPageIndex()))
+        if doc?.preStudy != nil,
+           let pi = virtualPages.firstIndex(where: { group in
+               group.contains { id in doc?.cards.first(where: { $0.id == id })?.kind == .preStudy }
+           }) {
+            items.append(OutlineItem(id: "ai-study-prestudy",
+                                     title: "第一章前 · 前置数学与推导训练",
+                                     level: 0, pageNumber: firstPage,
+                                     hasBookmark: false, hasNote: false, virtualPage: pi))
+        }
+        if doc?.report != nil,
+           let pi = virtualPages.firstIndex(where: { group in
+               group.contains { id in doc?.cards.first(where: { $0.id == id })?.kind == .report }
+           }) {
+            items.append(OutlineItem(id: "ai-study-report",
+                                     title: "数学能力诊断报告",
+                                     level: 0, pageNumber: firstPage,
+                                     hasBookmark: false, hasNote: false, virtualPage: pi))
+        }
+        return items + outline
+    }
+
+    // MARK: - Notes panel (page comment markers)
+
+    /// When non-nil, the note panel sheet is shown for this 1-based page.
+    public var notesPanelPage: Int?
+    public func openNotesPanel(page: Int) { notesPanelPage = max(1, page) }
+    public func closeNotesPanel() { notesPanelPage = nil }
+
+    // MARK: - Navigation
+
+    public func navigate(to page: Int) {
+        guard pageCount > 0 else { return }
+        let clamped = max(1, min(pageCount, page))
+        currentPage = clamped
+        navigation = PageNavRequest(page: clamped)
+    }
+
+    public func syncVisiblePage(_ page: Int) {
+        guard page > 0 else { return }
+        if currentPage != page { currentPage = page }
+    }
+
+    public func bumpDisplay() { displayTick &+= 1 }
+
+    public func updateZoomDisplay(_ scale: Double) { zoomScale = scale }
+
+    // MARK: - Tools
+
+    public func isToolVisible(_ tool: ActiveTool) -> Bool { visibleTools.contains(tool) }
+
+    public func tapTool(_ tool: ActiveTool) {
+        guard tool != .none else { return }
+        if !visibleTools.contains(tool) { visibleTools.insert(tool) }
+        activeTool = (activeTool == tool) ? .none : tool
+        if activeTool != .text {
+            // Leaving the text tool drops any empty text box and ends editing.
+            if let id = editingTextAnnotationID { deleteTextAnnotationIfEmpty(id: id) }
+            editingTextAnnotationID = nil
+        }
+    }
+
+    public func setToolVisible(_ tool: ActiveTool, _ visible: Bool) {
+        if visible { visibleTools.insert(tool) }
+        else { visibleTools.remove(tool); if activeTool == tool { activeTool = .none } }
+    }
+
+    // MARK: - Annotations
+
+    public func addAnnotation(_ annotation: Annotation) {
+        annotations.append(annotation)
+        selectedAnnotationID = annotation.id
+        isDirty = true
+        updateOutlineMarkers()
+    }
+
+    public func deleteAnnotation(_ id: String) {
+        annotations.removeAll { $0.id == id }
+        notes.removeAll { $0.annotationId == id }
+        if selectedAnnotationID == id { selectedAnnotationID = nil }
+        if editingTextAnnotationID == id { editingTextAnnotationID = nil }
+        isDirty = true
+        updateOutlineMarkers()
+    }
+
+    public func annotations(onPage page: Int) -> [Annotation] {
+        annotations.filter { $0.pageNumber == page }
+    }
+
+    // MARK: Text annotations
+
+    /// The text annotation currently being edited (nil = none).
+    public var editingTextAnnotationID: String?
+
+    /// Place a text box at a normalized page position and begin editing it.
+    public func addTextAnnotation(page: Int, anchor: Point, text: String = "") -> Annotation {
+        let now = ISO8601DateFormatter().string(from: Date())
+        let ann = Annotation(pageNumber: page, kind: .text, strokes: [], text: text,
+                             anchor: anchor.clamped(), createdAt: now,
+                             textColorHex: textColorHex, textSize: textSize)
+        annotations.append(ann)
+        selectedAnnotationID = nil
+        editingTextAnnotationID = ann.id
+        isDirty = true
+        updateOutlineMarkers()
+        return ann
+    }
+
+    public func updateTextAnnotation(id: String, text: String) {
+        guard let i = annotations.firstIndex(where: { $0.id == id }) else { return }
+        annotations[i].text = text
+        isDirty = true
+    }
+
+    public func textAnnotations(onPage page: Int) -> [Annotation] {
+        annotations.filter { $0.pageNumber == page && $0.kind == .text }
+    }
+
+    /// Delete a text box when it is left empty (e.g. eraser tap).
+    public func deleteTextAnnotationIfEmpty(id: String) {
+        guard let i = annotations.firstIndex(where: { $0.id == id }) else { return }
+        let t = annotations[i].text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if t.isEmpty { deleteAnnotation(id) }
+    }
+
+    // MARK: - Notes
+
+    public func addNote(_ note: Note) {
+        notes.append(note)
+        isDirty = true
+        updateOutlineMarkers()
+    }
+
+    public func updateNote(id: String, content: String) {
+        guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        notes[i].content = content
+        notes[i].updatedAt = ISO8601DateFormatter().string(from: Date())
+        isDirty = true
+    }
+
+    public func notes(onPage page: Int) -> [Note] { notes.filter { $0.pageNumber == page } }
+
+    // MARK: - Bookmarks
+
+    public func toggleBookmark(page: Int) {
+        if let i = bookmarks.firstIndex(where: { $0.pageNumber == page }) {
+            bookmarks.remove(at: i)
+        } else {
+            bookmarks.append(Bookmark(pageNumber: page, title: "第 \(page) 页",
+                                      createdAt: ISO8601DateFormatter().string(from: Date())))
+        }
+        updateOutlineMarkers(); isDirty = true
+    }
+
+    public func isBookmarked(_ page: Int) -> Bool { bookmarks.contains { $0.pageNumber == page } }
+
+    // MARK: - Outline markers
+
+    public func updateOutlineMarkers() {
+        let bm = Set(bookmarks.map(\.pageNumber))
+        let nt = Set(notes.map(\.pageNumber))
+        outline = outline.map { Self.recompute($0, bm, nt) }
+    }
+
+    private static func recompute(_ item: OutlineItem, _ bm: Set<Int>, _ nt: Set<Int>) -> OutlineItem {
+        var copy = item
+        copy.hasBookmark = bm.contains(item.pageNumber)
+        copy.hasNote = nt.contains(item.pageNumber)
+        copy.children = item.children.map { recompute($0, bm, nt) }
+        return copy
+    }
+
+    public func toggleOutlineExpansion(id: String) {
+        func toggle(_ items: inout [OutlineItem]) {
+            for i in items.indices {
+                if items[i].id == id { items[i].isExpanded.toggle() }
+                else { toggle(&items[i].children) }
+            }
+        }
+        toggle(&outline)
+    }
+
+    // MARK: - Search
+
+    public func runSearch() {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { searchResults = []; return }
+        guard let service = pdfService else { searchResults = []; return }
+
+        // Scanned PDFs have no text layer, so PDFKit's findString sees nothing —
+        // search the OCR cache instead (and it fills in progressively while the
+        // background index runs).
+        if isScanned || !ocrTextByPage.isEmpty {
+            let ocrResults = OCRTextService.shared.search(q, in: ocrTextByPage,
+                                                          scope: searchScope, currentPage: currentPage)
+            if ocrResults.isEmpty, !isScanned {
+                searchResults = service.search(query: q, scope: searchScope, currentPage: currentPage)
+            } else {
+                searchResults = ocrResults
+            }
+        } else {
+            searchResults = service.search(query: q, scope: searchScope, currentPage: currentPage)
+        }
+    }
+
+    // MARK: - AI
+
+    public func currentConversation() -> AIConversation? {
+        guard let id = currentConversationID else { return conversations.last }
+        return conversations.first { $0.id == id }
+    }
+
+    /// Start a fresh chat session while keeping every previous conversation in
+    /// the history, so the user can always hop back to an earlier thread.
+    public func startNewConversation() {
+        // Reuse an existing blank session instead of stacking empty ones.
+        if let id = currentConversationID,
+           let conv = conversations.first(where: { $0.id == id }),
+           conv.messages.isEmpty {
+            clearQuote()
+            return
+        }
+        let now = ISO8601DateFormatter().string(from: Date())
+        let conv = AIConversation(title: "新会话", messages: [],
+                                  createdAt: now, updatedAt: now)
+        conversations.append(conv)
+        currentConversationID = conv.id
+        aiPanelMode = .bottom
+        clearQuote()
+    }
+
+    /// Select an earlier conversation from the history.
+    public func selectConversation(_ id: String) {
+        currentConversationID = id
+        aiPanelMode = .bottom
+    }
+
+    /// Begin a quote-based question from an ink annotation: crop the page region
+    /// under the strokes and open the AI composer with that image chip.
+    public func quoteAnnotation(_ annotation: Annotation) {
+        selectedAnnotationID = nil
+        aiPanelMode = .input
+        quotedAnnotationLabel = "手写笔迹截选 · 第 \(annotation.pageNumber) 页"
+        guard let service = pdfService else { return }
+        Task.detached(priority: .userInitiated) {
+            let img = service.annotationCropImage(annotation, maxWidth: 460)
+            await MainActor.run {
+                ReaderState.shared.quotedAnnotationImage = img
+                ReaderState.shared.aiPanelMode = .input
+            }
+        }
+    }
+
+    public func clearQuote() {
+        quotedAnnotationImage = nil
+        quotedAnnotationLabel = nil
+        quotedAnnotationText = nil
+    }
+
+    public func sendAiMessage(_ text: String, context: String? = nil) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let now = ISO8601DateFormatter().string(from: Date())
+
+        if currentConversationID == nil || currentConversation() == nil {
+            let conv = AIConversation(title: String(trimmed.prefix(24)), messages: [],
+                                      createdAt: now, updatedAt: now)
+            conversations.append(conv)
+            currentConversationID = conv.id
+        }
+        guard let convID = currentConversationID,
+              let idx = conversations.firstIndex(where: { $0.id == convID }) else { return }
+
+        // When the first user message lands in a fresh conversation, give it a
+        // title drawn from the question so the history list stays meaningful.
+        if conversations[idx].messages.isEmpty {
+            conversations[idx].title = String(trimmed.prefix(24))
+        }
+
+        conversations[idx].messages.append(
+            AIMessage(role: .user, content: trimmed, timestamp: now,
+                      contextType: context != nil ? "annotation" : nil))
+
+        // Insert an empty assistant message immediately and stream tokens into it,
+        // so text appears progressively (like ChatGPT) instead of after a long wait.
+        let assistantID = UUID().uuidString
+        conversations[idx].messages.append(
+            AIMessage(id: assistantID, role: .assistant, content: "",
+                      timestamp: now, model: AIService.shared.chatModel))
+        isAiStreaming = true
+        streamingMessageID = assistantID
+
+        let stream = AIService.shared.streamReply(to: trimmed, context: context)
+
+        Task { @MainActor in
+            var acc = ""
+            var flushAt = Date()
+            do {
+                for try await delta in stream {
+                    acc += delta
+                    // Throttle UI updates to ~30fps to keep rendering smooth.
+                    if Date().timeIntervalSince(flushAt) > 0.033 {
+                        flushAt = Date()
+                        Self.updateMessage(convID: convID, id: assistantID, content: acc, model: nil)
+                    }
+                }
+                Self.updateMessage(convID: convID, id: assistantID, content: acc,
+                                   model: AIService.shared.chatModel)
+            } catch {
+                let msg = acc.isEmpty ? "(AI 调用失败：\(error))" : acc
+                Self.updateMessage(convID: convID, id: assistantID, content: msg, model: nil)
+            }
+            isAiStreaming = false
+            streamingMessageID = nil
+        }
+    }
+
+    private static func updateMessage(convID: String, id: String, content: String, model: String?) {
+        let state = ReaderState.shared
+        guard let i = state.conversations.firstIndex(where: { $0.id == convID }),
+              let j = state.conversations[i].messages.firstIndex(where: { $0.id == id }) else { return }
+        state.conversations[i].messages[j].content = content
+        if let model { state.conversations[i].messages[j].model = model }
+        state.conversations[i].updatedAt = ISO8601DateFormatter().string(from: Date())
+    }
+
+    // MARK: - OCR
+
+    public func startOcr(regenerateOutline: Bool = true) {
+        guard let path = pdfInfo.fileURL, isScanned else { return }
+        let url = URL(fileURLWithPath: path)
+        ocrStatus = .running(progress: 0)
+
+        // Load any cached OCR text immediately so search works right away.
+        let cached = OCRTextService.shared.loadCache(for: url)
+        if !cached.isEmpty { ocrTextByPage.merge(cached) { _, new in new } }
+
+        // The OCR pass loads its own PDFDocument internally — it must never
+        // share pages with the on-screen PDFView (that crashes CoreGraphics).
+        OCRService.shared.extractScannedOutline(pdfURL: url) { [weak self] p in
+            self?.ocrStatus = .running(progress: p)
+        } partial: { [weak self] items in
+            guard let self, regenerateOutline, !items.isEmpty else { return }
+            self.outline = items
+        } onPageText: { [weak self] idx, text in
+            Task { @MainActor in
+                guard let self else { return }
+                self.ocrTextByPage[idx] = text
+                if !self.searchText.isEmpty { self.runSearch() }
+            }
+        } completion: { [weak self] items in
+            guard let self else { return }
+            if regenerateOutline, let items, !items.isEmpty { self.outline = items }
+            self.ocrStatus = .done
+            self.refreshStudyGuide()
+            // Now OCR the remaining pages in the background for full-text search.
+            self.startSearchIndexing()
+        }
+    }
+
+    /// Background OCR of every not-yet-cached page so the scanned book becomes
+    /// fully searchable (and cached for next open).
+    public func startSearchIndexing() {
+        guard let path = pdfInfo.fileURL, isScanned else { return }
+        ocrIndexToken?.cancel()
+        let token = OCRCancelToken()
+        ocrIndexToken = token
+        let url = URL(fileURLWithPath: path)
+        let existing = ocrTextByPage
+        let pageCount = max(1, pdfService?.document?.pageCount ?? existing.count)
+        isOcrIndexing = true
+        ocrIndexProgress = Double(existing.count) / Double(pageCount)
+
+        Task.detached(priority: .utility) { [weak self] in
+            // `index` loads its own PDFDocument from the URL — isolated from the
+            // on-screen PDFView so the two never touch the same CGPDF pages.
+            let map = OCRTextService.shared.index(
+                url: url, existing: existing,
+                isCancelled: { token.isCancelled },
+                onPage: { idx, text in
+                    Task { @MainActor in
+                        guard let self, self.ocrIndexToken === token else { return }
+                        self.ocrTextByPage[idx] = text
+                        if !self.searchText.isEmpty, idx % 4 == 0 { self.runSearch() }
+                    }
+                },
+                progress: { p in
+                    Task { @MainActor in
+                        guard let self, self.ocrIndexToken === token else { return }
+                        self.ocrIndexProgress = p
+                    }
+                })
+            await MainActor.run {
+                guard let self, self.ocrIndexToken === token else { return }
+                self.ocrTextByPage = map
+                self.isOcrIndexing = false
+                self.ocrIndexProgress = 1
+                if !self.searchText.isEmpty { self.runSearch() }
+            }
+        }
+    }
+
+    // MARK: - Tool / sidebar helpers (menu + Esc driven)
+
+    /// Esc: leave the current tool without hiding it.
+    public func exitTool() {
+        if let id = editingTextAnnotationID { deleteTextAnnotationIfEmpty(id: id) }
+        editingTextAnnotationID = nil
+        activeTool = .none
+    }
+
+    /// Hide all tool circles (View ▸ 全部收起 / tools menu).
+    public func collapseAllTools() {
+        activeTool = .none
+        visibleTools = []
+    }
+
+    /// Show + select a sidebar tab (View menu shortcuts).
+    public func showSidebarTab(_ tab: SidebarTab) {
+        sidebarTab = tab
+        sidebarVisible = true
+    }
+
+    public func toggleSidebar() { sidebarVisible.toggle() }
+
+    // MARK: - Persistence
+
+    public func makeNotesFile() -> LumoraNotesFile {
+        let now = ISO8601DateFormatter().string(from: Date())
+        return LumoraNotesFile(
+            pdfFileName: pdfInfo.fileName, pdfFilePath: pdfInfo.fileURL,
+            pdfPageCount: pdfInfo.pageCount, isScanned: isScanned,
+            outline: outline, ocrTextByPage: [:],
+            annotations: annotations, notes: notes, bookmarks: bookmarks,
+            aiConversations: conversations, createdAt: now, updatedAt: now)
+    }
+
+    public func applyNotesFile(_ file: LumoraNotesFile) {
+        outline = file.outline
+        annotations = file.annotations
+        notes = file.notes
+        bookmarks = file.bookmarks
+        conversations = file.aiConversations
+        isDirty = false
+        updateOutlineMarkers()
+    }
+
+    // MARK: - Auto-save (Application Support)
+
+    /// Debounced write; coalesces a burst of edits into one disk write.
+    private func scheduleAutosave() {
+        guard pdfInfo.fileURL != nil else { return }
+        autosaveTask?.cancel()
+        autosaveTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled else { return }
+            _ = self.saveNotesToDisk()
+        }
+    }
+
+    /// Write the current state to the auto-save location. Returns false when no
+    /// file is open (e.g. the built-in sample) or the write failed.
+    @discardableResult
+    public func saveNotesToDisk() -> Bool {
+        guard let path = pdfInfo.fileURL else { return false }
+        let pdf = URL(fileURLWithPath: path)
+        guard NotesRepository.shared.save(makeNotesFile(), for: pdf) else { return false }
+        notesFileURL = NotesRepository.shared.url(for: pdf)
+        isDirty = false
+        return true
+    }
+
+    /// Flush a pending debounced auto-save immediately (before close/switch/quit).
+    public func flushAutosave() {
+        autosaveTask?.cancel()
+        autosaveTask = nil
+        if isDirty { _ = saveNotesToDisk() }
+    }
+
+    // MARK: - Sample data
+
+    public nonisolated static let sampleOutline: [OutlineItem] = [
+        OutlineItem(id: "s1", title: "封面", level: 0, pageNumber: 1, hasBookmark: false, hasNote: false),
+        OutlineItem(id: "s2", title: "第一章 机器学习概览", level: 0, pageNumber: 2, hasBookmark: false, hasNote: true, children: [
+            OutlineItem(id: "s2-1", title: "1.1 什么是机器学习", level: 1, pageNumber: 2, hasBookmark: false, hasNote: true),
+            OutlineItem(id: "s2-2", title: "1.2 监督学习", level: 1, pageNumber: 3, hasBookmark: true, hasNote: false),
+        ]),
+        OutlineItem(id: "s3", title: "第二章 线性模型", level: 0, pageNumber: 5, hasBookmark: false, hasNote: false, children: [
+            OutlineItem(id: "s3-1", title: "2.1 线性回归", level: 1, pageNumber: 5, hasBookmark: false, hasNote: false),
+            OutlineItem(id: "s3-2", title: "2.2 正则化", level: 1, pageNumber: 6, hasBookmark: false, hasNote: false),
+        ]),
+        OutlineItem(id: "s4", title: "附录", level: 0, pageNumber: 8, hasBookmark: false, hasNote: false),
+    ]
+}
+
+/// Simple thread-safe cancellation flag for background OCR indexing.
+final class OCRCancelToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _cancelled = false
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return _cancelled }
+    func cancel() { lock.lock(); _cancelled = true; lock.unlock() }
+}

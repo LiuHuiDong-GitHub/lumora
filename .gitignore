@@ -1,0 +1,11 @@
+# Swift build artifacts
+.build/
+build/
+*.app
+
+# macOS
+.DS_Store
+
+# Xcode
+DerivedData/
+*.xcodeproj/xcuserdata/

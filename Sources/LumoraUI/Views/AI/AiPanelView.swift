@@ -1,0 +1,289 @@
+import SwiftUI
+import LumoraCore
+
+/// ChatGPT-style AI answer panel.
+/// - `.bottom`: springs up from the bottom with side/top margins.
+/// - `.side`: docked to the right rail; the PDF stays centered behind it.
+public struct AiPanelView: View {
+    @Environment(ReaderState.self) private var reader
+    @ObservedObject private var l10n = L10n.shared
+    @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var focused: Bool
+    @State private var draft = ""
+
+    public init() {}
+
+    public var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                switch reader.aiPanelMode {
+                case .bottom:
+                    backdrop
+                    // Leaves a small gap to the top; taller than before (+18%).
+                    panel(width: min(geo.size.width - 120, 760),
+                          height: min(geo.size.height * 0.82 * 1.18, geo.size.height * 0.97),
+                          cornerRadius: 22,
+                          mode: .bottom)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                case .side:
+                    HStack(spacing: 0) {
+                        backdrop
+                        sideRail(in: geo)
+                    }
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                default:
+                    EmptyView()
+                }
+            }
+        }
+        .ignoresSafeArea()
+        .animation(.spring(response: 0.42, dampingFraction: 0.86), value: reader.aiPanelMode)
+    }
+
+    private var backdrop: some View {
+        Color.black.opacity(0.12)
+            .contentShape(Rectangle())
+            // Clicking outside the panel shrinks it back to the middle-bottom pill.
+            .onTapGesture { reader.aiPanelMode = .collapsed }
+    }
+
+    // MARK: Side rail (floating rounded card, small gap to the app top)
+
+    private func sideRail(in geo: GeometryProxy) -> some View {
+        let width = min(400, geo.size.width * 0.42)
+        let height = max(220, geo.size.height - 20)
+        return panel(width: width, height: height, cornerRadius: 22, mode: .side)
+            .padding(.top, 10)
+            .padding(.trailing, 10)
+            .padding(.bottom, 10)
+            .frame(maxHeight: .infinity)
+    }
+
+    // MARK: Panel body (no top bar in any mode)
+
+    private func panel(width: CGFloat, height: CGFloat,
+                       cornerRadius: CGFloat, mode: AiPanelMode) -> some View {
+        VStack(spacing: 0) {
+            messageList
+            Divider().opacity(0.5)
+            composer
+        }
+        .frame(width: width, height: height)
+        .background(chatSurface, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08))
+        }
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .shadow(color: .black.opacity(0.16), radius: 26, y: 8)
+        .overlay(alignment: .topTrailing) { floatingControls(for: mode) }
+    }
+
+    /// Header bar removed — only a couple of floating glyph buttons remain.
+    /// - middle (`.bottom`): ↖ arrow docks the panel to the right rail
+    /// - right rail (`.side`): ↘ arrow brings it back
+    /// The close (✕) button is intentionally gone; closing is done via Esc or
+    /// clicking outside the panel.
+    private func floatingControls(for mode: AiPanelMode) -> some View {
+        HStack(spacing: 6) {
+            historyButton
+            if mode == .bottom {
+                newConversationButton
+                floatingButton("arrow.up.right", l10n.t("移到右侧")) {
+                    reader.aiPanelMode = .side
+                }
+            } else {
+                floatingButton("arrow.down.left", l10n.t("移回中间")) {
+                    reader.aiPanelMode = .bottom
+                }
+                newConversationButton
+            }
+        }
+        .padding(.top, 12)
+        .padding(.trailing, 14)
+    }
+
+    /// Conversation history switcher: tap → open a popover listing earlier
+    /// sessions so the user can always return to a previous chat.
+    @ViewBuilder private var historyButton: some View {
+        if !reader.conversations.isEmpty {
+            Button { showHistory.toggle() } label: {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+                    .background(Circle().fill(.ultraThinMaterial).opacity(0.9))
+                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5))
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $showHistory, arrowEdge: .top) {
+                AiHistoryPopover(onClose: { showHistory = false })
+            }
+            .pointerHelp(l10n.t("聊天历史"))
+        }
+    }
+
+    private var newConversationButton: some View {
+        floatingButton("plus.bubble", l10n.t("新建会话")) {
+            reader.startNewConversation()
+        }
+    }
+
+    /// Whether the history popover is open.
+    @State private var showHistory = false
+
+    private func floatingButton(_ symbol: String, _ help: String,
+                                action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(.ultraThinMaterial).opacity(0.9))
+                .overlay(Circle().strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .pointerHelp(help)
+    }
+
+    /// ChatGPT-web-like surface: solid white (light) / near-black (dark).
+    private var chatSurface: Color {
+        colorScheme == .dark ? Color(red: 0.12, green: 0.12, blue: 0.13) : .white
+    }
+
+    private var messageList: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    let messages = reader.currentConversation()?.messages ?? []
+                    if messages.isEmpty {
+                        EmptyHint(symbol: "bubble.left.and.bubble.right", title: l10n.t("开始你的第一个提问"),
+                                  subtitle: l10n.t("也可以从页面手写标注旁点击“Ask ChatGPT”"))
+                    }
+                    ForEach(messages) { msg in
+                        MarkdownMessageRow(message: msg).id(msg.id)
+                    }
+                    if reader.isAiStreaming && reader.streamingMessageID == nil {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text(l10n.t("正在思考…")).font(Lumora.Typo.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 26)      // clears the floating corner glyphs
+                .padding(.bottom, 16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .onChange(of: reader.currentConversation()?.messages.count ?? 0) { _, _ in
+                scrollToBottom(proxy)
+            }
+            .onChange(of: reader.currentConversation()?.messages.last?.content ?? "") { _, _ in
+                if reader.isAiStreaming { scrollToBottom(proxy) }
+            }
+        }
+    }
+
+    private func scrollToBottom(_ proxy: ScrollViewProxy) {
+        guard let last = reader.currentConversation()?.messages.last else { return }
+        withAnimation(.easeOut(duration: 0.12)) {
+            proxy.scrollTo(last.id, anchor: .bottom)
+        }
+    }
+
+    private var composer: some View {
+        HStack(spacing: 8) {
+            TextField(l10n.t("继续提问…"), text: $draft, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(Lumora.Typo.body)
+                .lineLimit(1...4)
+                .focused($focused)
+                .onSubmit(send)
+            Button(action: send) {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .background(draft.trimmingCharacters(in: .whitespaces).isEmpty
+                                ? Color.secondary.opacity(0.4) : Color.accentColor, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private func send() {
+        let q = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        reader.sendAiMessage(q)
+        draft = ""
+    }
+}
+
+/// Conversation-history popover shown from the history button. Lets the user
+/// switch back to any earlier session or create a brand-new one.
+struct AiHistoryPopover: View {
+    @Environment(ReaderState.self) private var reader
+    @ObservedObject private var l10n = L10n.shared
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(l10n.t("对话历史")).font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Button { reader.startNewConversation(); onClose() } label: {
+                    Label(l10n.t("新建会话"), systemImage: "plus")
+                        .font(.system(size: 11, weight: .regular))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            Divider()
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(reader.conversations.reversed())) { conv in
+                        historyRow(conv)
+                    }
+                }
+                .padding(6)
+            }
+            .frame(maxHeight: 300)
+        }
+        .frame(width: 260)
+    }
+
+    private func historyRow(_ conv: AIConversation) -> some View {
+        let current = conv.id == reader.currentConversationID
+        return Button {
+            reader.selectConversation(conv.id)
+            onClose()
+        } label: {
+            HStack(spacing: 10) {
+                Text(conv.title)
+                    .font(.system(size: 13))
+                    .foregroundStyle(current ? .primary : .secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Text("\(conv.messages.count) 条")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                if current {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .contentShape(Rectangle())
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(current ? Color.accentColor.opacity(0.08) : Color.clear)
+        }
+        .buttonStyle(.plain)
+    }
+}

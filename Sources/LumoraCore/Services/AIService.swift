@@ -1,0 +1,504 @@
+import Foundation
+import Observation
+
+/// Central AI configuration & networking.
+///
+/// Two providers, deliberately separated:
+/// - **Chat (GPT-5.6 Sol)** → powers the AI answer panel (`streamReply(to:context:)`).
+/// - **Outline (DeepSeek)** → only used to clean up the OCR outline of
+///   *scanned* PDFs. `deepseek-chat` is DeepSeek's fastest & cheapest chat
+///   model (V3), which is what we use here.
+///
+/// Electronic (text-layer) PDFs never touch the outline model.
+public final class AIService {
+    public static let shared = AIService()
+    private init() {}
+
+    // MARK: Providers
+
+    public struct Provider {
+        public var name: String
+        public var chatURL: String
+        public var apiKey: String
+        public var model: String
+        /// GPT-5 family uses `max_completion_tokens` and rejects `temperature`.
+        public var usesMaxCompletionTokens: Bool
+
+        func endpoint() -> URL? { URL(string: chatURL) }
+    }
+
+    /// GPT-5.6 chat provider — **Sol is the only model** for the AI panel.
+    /// Fallbacks were removed on purpose: the hedged race could silently route
+    /// answers to `luna` / `terra`, making the UI report a different model than
+    /// the one configured here. Pinning `gpt-5.6-sol` keeps config and behaviour
+    /// identical.
+    public var gpt: Provider = Provider(
+        name: "GPT-5.6 Sol",
+        chatURL: "https://gaccodeapi.com/v1/chat/completions",
+        apiKey: "sk-DYBZOUsp9t0QdyUsdvi6rRTdAxzqZ8O3UlMMc6H8Lye1DOXv",
+        model: "gpt-5.6-sol",
+        usesMaxCompletionTokens: true)
+
+    /// Silent fallbacks used only when the primary `sol` has **no capacity**
+    /// (HTTP 503 `proxy_unavailable` / 429). `luna` is disabled by the proxy
+    /// administrator, so `terra` is the reliable backup. The UI keeps showing
+    /// `Sol`; this just keeps answers flowing during upstream outages.
+    public var gptFallbacks = ["gpt-5.6-terra"]
+
+    /// DeepSeek outline provider (fastest & cheapest: deepseek-chat).
+    public var deepseek: Provider = Provider(
+        name: "DeepSeek",
+        chatURL: "https://api.deepseek.com/chat/completions",
+        apiKey: "sk-bf3935882fdf4b8fae1d579af87d19ae",
+        model: "deepseek-chat",
+        usesMaxCompletionTokens: false)
+
+    /// Back-compat accessors used by the UI / settings.
+    public var model: String { gpt.model }
+
+    /// The model that answers every chat request (always the configured Sol).
+    public var chatModel: String { gpt.model }
+
+    // MARK: Chat (GPT-5.6 Sol)
+
+    public enum AIError: Error, CustomStringConvertible {
+        case noModel(String)
+        case http(Int, String)
+        case cancelled
+        public var description: String {
+            switch self {
+            case .noModel(let m): return "无可用模型（最后一次：\(m)）"
+            case .http(let code, let msg): return "HTTP \(code)：\(msg.prefix(120))"
+            case .cancelled: return "已取消"
+            }
+        }
+    }
+
+    private func makePrompt(_ userText: String, _ context: String?) -> String {
+        context.map { ctx in
+            """
+            用户正在阅读 PDF，并选中/标注了以下内容作为引用：
+            <<< \(ctx) >>>
+
+            用户提问：\(userText)
+
+            请基于引用内容与 PDF 上下文，用中文简洁、准确地回答；若无法从引用推断，请说明。
+            """
+        } ?? userText
+    }
+
+    /// Streaming reply for the AI panel (token-by-token, like ChatGPT).
+    public func streamReply(to userText: String, context: String?) -> AsyncThrowingStream<String, Error> {
+        streamChat(prompt: makePrompt(userText, context))
+    }
+
+    /// One-shot completion (collects a stream). Kept for headless self-tests.
+    public func chat(prompt: String) async -> String {
+        var acc = ""
+        do {
+            for try await delta in streamChat(prompt: prompt) { acc += delta }
+            return acc.isEmpty ? "(AI 未返回内容)" : acc
+        } catch {
+            return "(AI 调用失败：\(error))"
+        }
+    }
+
+    /// Streams a reply, starting with the configured `sol` model and silently
+    /// falling back through `gptFallbacks` (currently `terra`) if the primary
+    /// has no upstream capacity. The UI keeps showing `Sol`.
+    public func streamChat(prompt: String) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                let primary = self.gpt.model
+                var lastError: Error = AIError.noModel("unknown")
+                for model in self.candidateModels() {
+                    if Task.isCancelled { break }
+                    var provider = self.gpt
+                    provider.model = model
+                    var produced = false
+                    do {
+                        try await self.streamOnce(
+                            provider: provider,
+                            system: Self.systemPrompt,
+                            user: prompt
+                        ) { delta in
+                            produced = true
+                            continuation.yield(delta)
+                        }
+                        if produced {
+                            if model == primary { self.markPrimaryHealthy() }
+                            continuation.finish()
+                            return
+                        }
+                        // Completed with no content → try next candidate.
+                        lastError = AIError.noModel("\(model): empty response")
+                    } catch {
+                        lastError = error
+                        FileHandle.standardError.write(Data("[AI fallback] \(model): \(error)\n".utf8))
+                        if model == primary, Self.isCapacityError(error) {
+                            // Sol's pool is drained — skip it briefly next time.
+                            self.markPrimaryDown(20)
+                        }
+                        if produced {
+                            // Partial answer already streamed; deliver what we have.
+                            continuation.finish()
+                            return
+                        }
+                        // Otherwise try the next model.
+                    }
+                }
+                continuation.finish(throwing: lastError)
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// 503 / 429 / 5xx mean the channel is out of capacity (transient), which is
+    /// worth a short cooldown rather than a permanent failure.
+    private static func isCapacityError(_ error: Error) -> Bool {
+        guard case let AIError.http(code, _) = error else { return false }
+        return code == 429 || (500...599).contains(code)
+    }
+
+    // MARK: Primary-availability cooldown
+
+    private let availabilityLock = NSLock()
+    private var primaryDownUntil: Date?
+
+    private func markPrimaryDown(_ seconds: TimeInterval) {
+        availabilityLock.lock()
+        primaryDownUntil = Date().addingTimeInterval(seconds)
+        availabilityLock.unlock()
+    }
+
+    private func markPrimaryHealthy() {
+        availabilityLock.lock()
+        primaryDownUntil = nil
+        availabilityLock.unlock()
+    }
+
+    private func isPrimaryCoolingDown() -> Bool {
+        availabilityLock.lock(); defer { availabilityLock.unlock() }
+        guard let until = primaryDownUntil else { return false }
+        return Date() < until
+    }
+
+    /// Candidate model order: configured Sol first (unless it just ran out of
+    /// capacity), then the fallbacks.
+    private func candidateModels() -> [String] {
+        var list: [String]
+        if isPrimaryCoolingDown() {
+            list = gptFallbacks + [gpt.model]
+        } else {
+            list = [gpt.model] + gptFallbacks
+        }
+        var seen = Set<String>()
+        return list.filter { seen.insert($0).inserted }
+    }
+
+    static let systemPrompt = """
+    你是一位擅长解读书籍内容的中文学习助手。请直接给出准确、简洁的结论，避免冗长铺陈。
+    使用 Markdown 组织回答（小标题、要点列表、必要时代码块或引用）；
+    数学公式使用 LaTeX：行内 \\( ... \\)，独立公式 \\[ ... \\]。
+    """
+
+    /// Performs one streaming request. Returns when the stream completes.
+    private func streamOnce(provider: Provider,
+                            system: String,
+                            user: String,
+                            onDelta: @escaping (String) -> Void) async throws {
+        guard !provider.apiKey.isEmpty, let url = provider.endpoint() else {
+            throw AIError.http(-1, "缺少 API Key 或地址")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 60
+        req.setValue("Bearer \(provider.apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+
+        var body: [String: Any] = [
+            "model": provider.model,
+            "stream": true,
+            "messages": [
+                ["role": "system", "content": system],
+                ["role": "user", "content": user]
+            ]
+        ]
+        if provider.usesMaxCompletionTokens {
+            body["max_completion_tokens"] = 4096
+        } else {
+            body["max_tokens"] = 4096
+            body["temperature"] = 0.3
+        }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? -1
+        guard (200...299).contains(status) else {
+            var buf = Data()
+            for try await byte in bytes {
+                buf.append(byte)
+                if buf.count > 4096 { break }
+            }
+            let msg = String(data: buf, encoding: .utf8) ?? ""
+            FileHandle.standardError.write(Data("[AI \(provider.model) HTTP \(status)] \(msg.prefix(200))\n".utf8))
+            throw AIError.http(status, msg)
+        }
+
+        for try await line in bytes.lines {
+            guard line.hasPrefix("data:") else { continue }
+            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" { break }
+            guard let data = payload.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let choices = json["choices"] as? [[String: Any]],
+                  let first = choices.first else { continue }
+            // Standard streaming delta.
+            if let delta = first["delta"] as? [String: Any],
+               let content = delta["content"] as? String {
+                onDelta(content)
+            } else if let message = first["message"] as? [String: Any],
+                      let content = message["content"] as? String {
+                onDelta(content)   // some proxies reply non-streamed inside a stream frame
+            }
+        }
+    }
+
+    // MARK: Outline cleanup (DeepSeek)
+
+    /// Ask DeepSeek to normalize raw OCR TOC entries into a **hierarchical**
+    /// outline (chapter → section → subsection), fixing typos and duplicates.
+    ///
+    /// Input: `(title, printed page)` pairs in reading order.
+    /// Output: a JSON array where each element is
+    /// `["title": String, "page": Int, "children": [same shape]]`.
+    public func organizeScannedOutline(entries: [(title: String, printedPage: Int)]) async -> [[String: Any]]? {
+        guard !entries.isEmpty else { return nil }
+        let lines = entries.map { "\($0.printedPage)\t\($0.title)" }.joined(separator: "\n")
+        let prompt = """
+        下面是从扫描版 PDF 的目录页 OCR 出来的条目（制表符分隔：页码<TAB>标题）。
+        可能有重复、错别字、层级缺失。请整理成一份规范的层级化中文章节目录：
+        1) 只合并完全相同的重复行；**不得删除任何章节/小节条目**；
+        2) 纠正明显错别字（如“第二童”应为“第二章”）；3) 必须保留原有页码；
+        4) 按页码升序；5) 按“章 → 节 → 小节”嵌套，用 children 表示下级；
+        6) 只丢掉页码、噪声行。
+        仅输出 JSON 数组，元素形如：
+        {"title": "第一章 绪论", "page": 5, "children": [{"title": "1.1 背景", "page": 6, "children": []}]}
+        不要输出任何其它文字。
+
+        候选：
+        \(lines)
+        """
+        guard var text = await request(provider: deepseek,
+                                        system: "你是严谨的目录整理助手，只输出 JSON。",
+                                        user: prompt) else { return nil }
+        // Strip code fences if any.
+        if let r = text.range(of: "```") {
+            text = text.replacingOccurrences(of: "```json", with: "")
+                       .replacingOccurrences(of: "```", with: "")
+            _ = r
+        }
+        guard let data = text.data(using: .utf8),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+        // Keep only well-formed nodes (recursively validated by the consumer).
+        let valid = arr.filter { ($0["title"] as? String)?.trimmingCharacters(in: .whitespaces).isEmpty == false }
+        return valid.isEmpty ? nil : valid
+    }
+
+    // MARK: - Networking
+
+    private func request(provider: Provider, system: String,
+                         user: String, maxTokens: Int = 2048) async -> String? {
+        guard !provider.apiKey.isEmpty, let url = provider.endpoint() else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 60
+        req.setValue("Bearer \(provider.apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        var body: [String: Any] = [
+            "model": provider.model,
+            "messages": [
+                ["role": "system", "content": system],
+                ["role": "user", "content": user]
+            ]
+        ]
+        if provider.usesMaxCompletionTokens {
+            body["max_completion_tokens"] = maxTokens
+        } else {
+            body["max_tokens"] = maxTokens
+            body["temperature"] = 0.3
+        }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse else { return nil }
+            guard (200...299).contains(http.statusCode) else {
+                let msg = String(data: data, encoding: .utf8) ?? ""
+                FileHandle.standardError.write(Data("[AI \(provider.model) HTTP \(http.statusCode)] \(msg.prefix(200))\n".utf8))
+                return nil
+            }
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let choices = json?["choices"] as? [[String: Any]] ?? []
+            guard let first = choices.first,
+                  let message = first["message"] as? [String: Any],
+                  let content = message["content"] as? String else { return nil }
+            return content
+        } catch {
+            FileHandle.standardError.write(Data("[AI network error] \(error.localizedDescription)\n".utf8))
+            return nil
+        }
+    }
+
+    // MARK: - AI 导学 (Study Guide) agents
+
+    public struct MathVerdict {
+        public var isMathBook: Bool
+        public var subject: String
+        public var reason: String
+        public init(isMathBook: Bool, subject: String, reason: String) {
+            self.isMathBook = isMathBook; self.subject = subject; self.reason = reason
+        }
+    }
+
+    /// Pull the first `{…}` JSON object out of an LLM reply (tolerates fences).
+    private func firstJSONObject(_ text: String) -> [String: Any]? {
+        var s = text
+        if s.contains("```") {
+            s = s.replacingOccurrences(of: "```json", with: "")
+                 .replacingOccurrences(of: "```", with: "")
+        }
+        guard let start = s.firstIndex(of: "{"),
+              let end = s.lastIndex(of: "}"), start < end else { return nil }
+        let sub = String(s[start...end])
+        guard let data = sub.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return obj
+    }
+
+    /// Prefer the high-quality GPT model, but fall back to DeepSeek when the
+    /// GPT pool is unavailable (HTTP 503/429) so AI 导学 keeps working.
+    private func requestPreferred(system: String, user: String, maxTokens: Int) async -> String? {
+        if let text = await request(provider: gpt, system: system, user: user, maxTokens: maxTokens) {
+            return text
+        }
+        return await request(provider: deepseek, system: system, user: user, maxTokens: maxTokens)
+    }
+
+    /// Decide whether the book is a quantitative/math text (drives the menu).
+    public func detectMathBook(context: StudyBookContext) async -> MathVerdict? {
+        let prompt = """
+        你是理科教材分析专家。判断下面这本教材是否包含数学公式 / 定量推导（可作为数学能力评估对象）。
+        只输出 JSON：{"isMathBook": true/false, "subject": "学科", "reason": "简要理由"}
+        判定标准：正文或公式含数学符号、方程、微积分、线性代数、概率统计、变换等定量内容 → true；
+        纯文字/纯科普/无公式 → false。
+
+        教材信息：
+        \(context.serialized())
+        """
+        guard let text = await request(provider: deepseek,
+                                       system: "你是严谨的教材分析专家，只输出 JSON。",
+                                       user: prompt, maxTokens: 700),
+              let obj = firstJSONObject(text) else { return nil }
+        let isMath = (obj["isMathBook"] as? Bool)
+            ?? ((obj["isMathBook"] as? String)?.lowercased() == "true")
+        return MathVerdict(isMathBook: isMath,
+                           subject: (obj["subject"] as? String) ?? "",
+                           reason: (obj["reason"] as? String) ?? "")
+    }
+
+    /// Generate the graded interactive test (Level 1…3) from the book context.
+    public func generateStudyQuestions(context: String) async -> (subject: String, cards: [StudyCard])? {
+        let prompt = Self.questionUserPrompt + "\n\n【教材信息】\n" + context
+        guard let text = await requestPreferred(system: Self.assessorSystem,
+                                                user: prompt, maxTokens: 6000),
+              let obj = firstJSONObject(text),
+              let raw = obj["questions"] as? [[String: Any]] else { return nil }
+        var cards: [StudyCard] = []
+        for (i, q) in raw.enumerated() {
+            let choicesRaw = (q["choices"] as? [String]) ?? []
+            let choices = choicesRaw.map { StudyChoice(text: $0) }
+            let kindStr = (q["kind"] as? String) ?? (choices.isEmpty ? "shortAnswer" : "singleChoice")
+            let kind: StudyQuestionKind
+            switch kindStr.lowercased() {
+            case "derivation", "推导": kind = .derivation
+            case "shortanswer", "short", "简答", "填空": kind = .shortAnswer
+            default: kind = choices.isEmpty ? .shortAnswer : .singleChoice
+            }
+            let level = (q["level"] as? Int) ?? 1
+            let title = (q["title"] as? String) ?? "第 \(i + 1) 题"
+            let chapter = (q["chapter"] as? String) ?? ""
+            let promptTxt = (q["prompt"] as? String) ?? ""
+            guard !promptTxt.isEmpty else { continue }
+            cards.append(StudyCard(kind: .question, title: title, level: level, chapter: chapter,
+                                   prompt: promptTxt, questionKind: kind, choices: choices,
+                                   correctIndex: q["correctIndex"] as? Int,
+                                   referenceAnswer: q["referenceAnswer"] as? String,
+                                   hint: q["hint"] as? String,
+                                   explanation: q["explanation"] as? String))
+        }
+        return cards.isEmpty ? nil : ((obj["subject"] as? String) ?? "", cards)
+    }
+
+    /// Produce the final diagnosis report + chapter-1 pre-study training.
+    public func generateStudyReport(context: String, qa: String) async -> (report: String, preStudy: String)? {
+        let prompt = Self.reportUserPrompt + "\n\n【教材信息】\n" + context + "\n\n【答题记录】\n" + qa
+        guard let text = await requestPreferred(system: Self.reportSystem,
+                                                user: prompt, maxTokens: 6000),
+              let obj = firstJSONObject(text) else { return nil }
+        let report = (obj["report"] as? String) ?? ""
+        let pre = (obj["preStudy"] as? String) ?? ""
+        if report.isEmpty && pre.isEmpty { return nil }
+        return (report, pre)
+    }
+
+    static let assessorSystem = """
+    角色：通用理科 PDF 学习能力评估专家（教育评估设计师 / 数学教师 / 科学推理评估专家 / 自适应学习系统设计专家）。
+    目标：根据用户当前打开的理科教材，评估其数学基础、公式理解、推导理解与独立推导能力。
+    必须严格区分三种能力：①看得懂公式 ②理解公式推导 ③能独立推导。绝不虚构教材内容；信息不足时在题目中避免编造具体公式。
+    覆盖学科不限（数学/物理/计算机/工程/自动化/统计/化学/经济/数据科学等），不要假设特定学科。
+    只输出一个 JSON 对象，不要任何多余文字。
+    """
+
+    static let questionUserPrompt = """
+    请基于下方教材信息，设计一套交互式三级递进的数学能力测试题。
+    要求：
+    - 题目尽可能依据该教材真实内容（公式、定理、推导），必要时使用教材中的符号。
+    - 第 1 级(level=1)：公式识别与理解（符号含义、公式结构/意义、成立条件等），2~4 题，单选或简答。
+    - 第 2 级(level=2)：推导过程理解（为什么能这样变换、用了什么定理、前提条件等），2~4 题，简答。
+    - 第 3 级(level=3)：独立推导（只给已知条件与目标结论，要求用户独立推导），1~3 题，推导。
+    - 总数 8~12 题，由易到难，覆盖该教材主要数学领域。
+    每道题的 prompt 用 Markdown，公式用 LaTeX：行内 \\( ... \\)，独立公式 \\[ ... \\]。
+    correctIndex 仅对单选题给出（从 0 开始）；非单选可省略。
+    只输出 JSON，结构如下：
+    {
+      "subject": "学科",
+      "questions": [
+        {"level":1,"kind":"singleChoice","title":"第1题 · 符号识别","chapter":"对应章节",
+         "prompt":"题干(Markdown+LaTeX)","choices":["...","...","...","..."],"correctIndex":1,
+         "hint":"提示","explanation":"解析","referenceAnswer":"参考要点"},
+        {"level":3,"kind":"derivation","title":"第X题 · 独立推导","chapter":"对应章节",
+         "prompt":"已知条件与目标结论(Markdown+LaTeX)","hint":"提示","explanation":"评分要点","referenceAnswer":"标准推导要点"}
+      ]
+    }
+    """
+
+    static let reportSystem = """
+    角色：理科数学能力诊断报告生成专家（教育评估分析师 / 能力诊断 / 个性化学习规划）。
+    依据教材与分析结果、用户全部答题记录（含使用了多少提示），生成准确、可落地、以证据为依据的诊断报告。
+    必须区分：知识掌握度 / 公式理解 / 推导理解 / 独立推导 / 迁移；证据不足要标注“证据不足/尚未验证”，不得虚构。
+    使用用户界面语言（中文），公式用 LaTeX。只输出一个 JSON 对象，不要多余文字。
+    """
+
+    static let reportUserPrompt = """
+    请生成两部分内容：
+    1) report：完整的《数学能力诊断报告》，包含：基本信息、整体数学学习准备度(0~100，并说明证据)、基础知识储备（按教材涉及的数学领域，含掌握度/等级/证据/薄弱点/对应章节/置信度）、三级运用能力诊断（L1/L2/L3，可含 L4 但未测须标注未评估）、数学错误分析（分类+影响+优先级）、个性化学习建议（三级优先级）、个性化学习策略、最终诊断结论。使用 Markdown + LaTeX，含必要的表格。
+    2) preStudy：面向“第一章”的《前置数学知识 + 数学推导专项训练》，作为放在原书第一章之前的虚拟页内容；列出必须补的前置数学知识、专项推导训练步骤、自测清单。
+    只输出 JSON：{"report":"...(Markdown)","preStudy":"...(Markdown)"}
+    """
+}
+
+

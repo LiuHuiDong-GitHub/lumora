@@ -1,0 +1,268 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+import LumoraCore
+import LumoraUI
+
+@main
+struct LumoraApp: App {
+    @NSApplicationDelegateAdaptor(AppController.self) private var appDelegate
+    @State private var store = ReaderState.shared
+
+    var body: some Scene {
+        WindowGroup("Lumora") {
+            ReaderView()
+                .environment(store)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentSize)
+        .defaultSize(width: 1200, height: 800)
+        .commands {
+            LumoraFileCommands()
+            LumoraSidebarCommands()
+            LumoraToolCommands()
+            LumoraSettingsCommands()
+            LumoraAICommands()
+            LumoraHelpCommands()
+        }
+
+        WindowGroup("设置", id: "settings") {
+            SettingsView().environment(ReaderState.shared)
+        }
+        .windowStyle(.titleBar)
+        .defaultSize(width: 480, height: 420)
+
+        WindowGroup("Lumora Help", id: "help") {
+            HelpWindowView()
+        }
+        .windowStyle(.titleBar)
+        .defaultSize(width: 460, height: 480)
+    }
+
+    init() {
+        if let img = Brand.nsLogo {
+            let rounded = RoundedIcon.make(img)
+            DispatchQueue.main.async { NSApplication.shared.applicationIconImage = rounded }
+        }
+        // Headless self-test hooks (see Snapshot / ScanTool).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            ScanTool.runIfRequested()
+            Snapshot.runIfRequested()
+        }
+    }
+}
+
+// MARK: - File menu
+
+struct LumoraFileCommands: Commands {
+    @ObservedObject private var l10n = L10n.shared
+    @ObservedObject private var recents = RecentDocuments.shared
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button(l10n.t("打开 PDF…")) { AppController.shared.openPDF() }
+                .keyboardShortcut("o", modifiers: [.command])
+
+            Menu(l10n.t("打开最近 PDF")) {
+                let items = recents.existing
+                if items.isEmpty {
+                    Button(l10n.t("无最近文件")) {}
+                        .disabled(true)
+                } else {
+                    ForEach(Array(items.enumerated()), id: \.offset) { _, url in
+                        Button(url.deletingPathExtension().lastPathComponent) {
+                            Task { @MainActor in ReaderState.shared.open(url: url) }
+                        }
+                    }
+                    Divider()
+                    Button(l10n.t("清除菜单")) { recents.clear() }
+                }
+            }
+
+            Divider()
+            Button(l10n.t("打开示例文档")) { ReaderState.shared.loadSample() }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+            Divider()
+            Button(l10n.t("保存笔记文件…")) { AppController.shared.saveNotes() }
+                .keyboardShortcut("s", modifiers: [.command])
+                .disabled(!ReaderState.shared.isDirty && ReaderState.shared.notes.isEmpty)
+            Button(l10n.t("载入笔记文件…")) { AppController.shared.loadNotes() }
+                .keyboardShortcut("l", modifiers: [.command])
+            Divider()
+            Button(l10n.t("关闭文档")) { ReaderState.shared.closeDocument() }
+                .keyboardShortcut("w", modifiers: [.command])
+        }
+    }
+}
+
+// MARK: - View / sidebar menu
+
+struct LumoraSidebarCommands: Commands {
+    @ObservedObject private var l10n = L10n.shared
+
+    var body: some Commands {
+        CommandGroup(before: .toolbar) {
+            Button(l10n.t("显示目录")) { ReaderState.shared.showSidebarTab(.outline) }
+                .keyboardShortcut("1", modifiers: [.command])
+            Button(l10n.t("显示缩略图")) { ReaderState.shared.showSidebarTab(.thumbnails) }
+                .keyboardShortcut("2", modifiers: [.command])
+            Button(l10n.t("搜索")) { ReaderState.shared.showSidebarTab(.search) }
+                .keyboardShortcut("3", modifiers: [.command])
+            Button(l10n.t("显示 / 隐藏侧边栏")) { ReaderState.shared.toggleSidebar() }
+                .keyboardShortcut("0", modifiers: [.command])
+            Divider()
+        }
+    }
+}
+
+// MARK: - Appearance & tools menu
+
+struct LumoraToolCommands: Commands {
+    @ObservedObject private var l10n = L10n.shared
+
+    var body: some Commands {
+        CommandGroup(after: .sidebar) {
+            Menu(l10n.t("阅读背景")) {
+                backgroundButton(.glass, l10n.t("毛玻璃"))
+                backgroundButton(.white, l10n.t("白色"))
+                backgroundButton(.chrome, l10n.t("暗灰"))
+            }
+            Divider()
+            Menu(l10n.t("标注工具")) {
+                Button(l10n.t("手写标注")) { ReaderState.shared.tapTool(.draw) }
+                    .keyboardShortcut("d", modifiers: [.command])
+                Button(l10n.t("添加文字")) { ReaderState.shared.tapTool(.text) }
+                    .keyboardShortcut("t", modifiers: [.command])
+                Button(l10n.t("橡皮擦")) { ReaderState.shared.tapTool(.eraser) }
+                    .keyboardShortcut("e", modifiers: [.command])
+                Divider()
+                Button(l10n.t("退出当前工具")) { ReaderState.shared.exitTool() }
+                Button(l10n.t("全部收起")) { ReaderState.shared.collapseAllTools() }
+                    .keyboardShortcut("h", modifiers: [.command, .shift])
+            }
+        }
+    }
+
+    private func backgroundButton(_ theme: BackgroundTheme, _ title: String) -> some View {
+        Button {
+            ReaderState.shared.theme = theme
+        } label: {
+            if ReaderState.shared.theme == theme {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
+        }
+    }
+}
+
+// MARK: - Settings
+
+struct LumoraSettingsCommands: Commands {
+    @ObservedObject private var l10n = L10n.shared
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button(l10n.t("设置…")) { openWindow(id: "settings") }
+                .keyboardShortcut(",", modifiers: [.command])
+        }
+    }
+}
+
+// MARK: - AI menu
+
+struct LumoraAICommands: Commands {
+    @ObservedObject private var l10n = L10n.shared
+    @ObservedObject private var study = StudyGuideCenter.shared
+
+    var body: some Commands {
+        if study.isMathBook {
+            CommandMenu(l10n.t("AI 导学")) {
+                Button(l10n.t("开始数学能力评估")) { study.open() }
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
+                Button(l10n.t("重新生成测试题")) { study.generate() }
+                    .disabled(study.isBusy)
+            }
+        }
+    }
+}
+
+// MARK: - Help
+
+struct LumoraHelpCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(replacing: .help) {
+            Button("Lumora Help") { openWindow(id: "help") }
+                .keyboardShortcut(KeyEquivalent("?"), modifiers: [.command])
+        }
+    }
+}
+
+/// AppKit bridge for file open / save panels.
+@MainActor
+final class AppController: NSObject, NSApplicationDelegate {
+    static let shared = AppController()
+    override init() { super.init() }
+
+    func openPDF() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.allowsMultipleSelection = false
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.begin { result in
+            guard result == .OK, let url = panel.url else { return }
+            Task { @MainActor in ReaderState.shared.open(url: url) }
+        }
+    }
+
+    /// Open PDFs delivered by Finder / Dock "Open With" / drag onto the icon.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let pdf = urls.first(where: { $0.pathExtension.lowercased() == "pdf" }) else { return }
+        Task { @MainActor in ReaderState.shared.open(url: pdf) }
+    }
+
+    /// Flush any pending debounced auto-save before the app quits.
+    func applicationWillTerminate(_ notification: Notification) {
+        ReaderState.shared.flushAutosave()
+    }
+
+    func saveNotes() {
+        guard ReaderState.shared.isDirty else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [UTType(NotesStore.fileExtension)!]
+        panel.nameFieldStringValue =
+            (ReaderState.shared.pdfInfo.fileName as NSString).deletingPathExtension + ".lumora"
+        panel.begin { result in
+            guard result == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                do {
+                    try NotesStore.save(ReaderState.shared.makeNotesFile(), to: url)
+                    ReaderState.shared.notesFileURL = url
+                    ReaderState.shared.isDirty = false
+                } catch {
+                    print("保存失败：\(error)")
+                }
+            }
+        }
+    }
+
+    func loadNotes() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [UTType(NotesStore.fileExtension)!]
+        panel.begin { result in
+            guard result == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                do {
+                    let file = try NotesStore.load(from: url)
+                    ReaderState.shared.applyNotesFile(file)
+                } catch {
+                    print("读取失败：\(error)")
+                }
+            }
+        }
+    }
+}
