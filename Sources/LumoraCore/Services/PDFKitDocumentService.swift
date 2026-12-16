@@ -141,6 +141,45 @@ public final class PDFKitDocumentService {
         return out
     }
 
+    // MARK: Annotation text (quote context)
+
+    /// Text content under an ink annotation — the PDF text layer within the
+    /// stroke bounds (falling back to the whole page). Used as the quoted
+    /// context when the user asks the AI about a marked region.
+    public func textUnderAnnotation(_ annotation: Annotation) -> String? {
+        guard let doc = document, let page = doc.page(at: annotation.pageNumber - 1) else { return nil }
+        let pageText = page.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !annotation.strokes.isEmpty else { return pageText }
+
+        // Normalized (0…1, top-left) bounding box of the strokes + anchor.
+        var minX = 1.0, minY = 1.0, maxX = 0.0, maxY = 0.0
+        for stroke in annotation.strokes {
+            for p in stroke.points {
+                minX = min(minX, p.x); maxX = max(maxX, p.x)
+                minY = min(minY, p.y); maxY = max(maxY, p.y)
+            }
+        }
+        minX = min(minX, annotation.anchor.x); maxX = max(maxX, annotation.anchor.x)
+        minY = min(minY, annotation.anchor.y); maxY = max(maxY, annotation.anchor.y)
+        guard maxX > minX, maxY > minY else { return pageText }
+
+        let pad = 0.02
+        let nx0 = max(0, minX - pad), nx1 = min(1, maxX + pad)
+        let ny0 = max(0, minY - pad), ny1 = min(1, maxY + pad)
+        let bounds = page.bounds(for: .mediaBox)
+        // Flip Y: normalized top-left → page coordinates (bottom-left origin).
+        let rect = CGRect(x: nx0 * bounds.width,
+                          y: (1 - ny1) * bounds.height,
+                          width: (nx1 - nx0) * bounds.width,
+                          height: (ny1 - ny0) * bounds.height)
+        if let sel = page.selection(for: rect),
+           let s = sel.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !s.isEmpty {
+            return s
+        }
+        return pageText
+    }
+
     // MARK: Search
 
     public func search(query: String, scope: SearchScope, currentPage: Int) -> [SearchResult] {

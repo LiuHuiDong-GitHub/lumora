@@ -185,6 +185,8 @@ public final class L10n: ObservableObject {
         "个结果": "results",
         "书签": "Bookmark",
         "引用笔迹": "Quoted ink",
+        "引用内容": "Quoted content",
+        "请解释我引用的这段内容。": "Please explain the content I quoted.",
         "询问 Lumora，或就当前内容提问…": "Ask Lumora about the current page…",
         "向 AI 提问（点击展开）": "Ask AI (click to expand)",
         "实时语音识别": "Live speech recognition",

@@ -16,19 +16,54 @@ struct MarkdownMessageRow: View {
 
     private var isStreamingThis: Bool { reader.streamingMessageID == message.id }
 
+    private var hasQuote: Bool {
+        message.quoteLabel != nil || (message.quoteText?.isEmpty == false)
+    }
+
+    /// The quoted content the user referenced when asking, shown above their
+    /// message so the panel visibly carries the citation into the answer.
+    private var userQuote: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                Image(systemName: "quote.opening").font(.system(size: 9, weight: .semibold))
+                Text(message.quoteLabel ?? "引用内容")
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            .foregroundStyle(.secondary)
+            if let text = message.quoteText, !text.isEmpty {
+                Text(inline(text))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(4)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(maxWidth: 260, alignment: .leading)
+        .background(Color.primary.opacity(0.04),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(Color.accentColor.opacity(0.25)))
+    }
+
     var body: some View {
         if message.role == .user {
-            HStack {
-                Spacer(minLength: 48)
-                Text(inline(message.content))
-                    .font(Lumora.Typo.body)
-                    .foregroundStyle(.primary)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.primary.opacity(0.06),
-                                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            VStack(alignment: .trailing, spacing: 6) {
+                if hasQuote { userQuote }
+                HStack {
+                    Spacer(minLength: 48)
+                    Text(inline(message.content))
+                        .font(Lumora.Typo.body)
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.primary.opacity(0.06),
+                                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .trailing)
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 if isStreamingThis {

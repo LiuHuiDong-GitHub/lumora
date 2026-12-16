@@ -681,6 +681,22 @@ public final class ReaderState {
         selectedAnnotationID = nil
         aiPanelMode = .input
         quotedAnnotationLabel = "手写笔迹截选 · 第 \(annotation.pageNumber) 页"
+
+        // Capture the actual quoted content so the panel can show it and the LLM
+        // can use it as context. Text annotations carry their text directly;
+        // ink annotations fall back to the page's text layer / OCR.
+        if annotation.kind == .text,
+           let t = annotation.text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            quotedAnnotationText = t
+        } else {
+            var content = pdfService?.textUnderAnnotation(annotation)
+            if content?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+                content = ocrTextByPage[annotation.pageNumber]
+            }
+            let trimmed = content?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            quotedAnnotationText = trimmed.isEmpty ? nil : trimmed
+        }
+
         guard let service = pdfService else { return }
         Task.detached(priority: .userInitiated) {
             let img = service.annotationCropImage(annotation, maxWidth: 460)
@@ -697,9 +713,16 @@ public final class ReaderState {
         quotedAnnotationText = nil
     }
 
-    public func sendAiMessage(_ text: String, context: String? = nil) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+    public func sendAiMessage(_ text: String, context: String? = nil, quoteLabel: String? = nil) {
+        var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let quote = context?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasQuote = !(quote ?? "").isEmpty || quoteLabel != nil
+        // A quote alone is enough to ask — fall back to a sensible prompt when
+        // the user didn't type anything.
+        if trimmed.isEmpty {
+            guard hasQuote else { return }
+            trimmed = "请解释我引用的这段内容。"
+        }
         let now = ISO8601DateFormatter().string(from: Date())
 
         if currentConversationID == nil || currentConversation() == nil {
@@ -719,7 +742,9 @@ public final class ReaderState {
 
         conversations[idx].messages.append(
             AIMessage(role: .user, content: trimmed, timestamp: now,
-                      contextType: context != nil ? "annotation" : nil))
+                      contextType: hasQuote ? "annotation" : nil,
+                      quoteText: (quote?.isEmpty == false) ? quote : nil,
+                      quoteLabel: quoteLabel))
 
         // Insert an empty assistant message immediately and stream tokens into it,
         // so text appears progressively (like ChatGPT) instead of after a long wait.
@@ -730,7 +755,9 @@ public final class ReaderState {
         isAiStreaming = true
         streamingMessageID = assistantID
 
-        let stream = AIService.shared.streamReply(to: trimmed, context: context)
+        // The real quoted content (falling back to the label) is sent to the LLM.
+        let aiContext: String? = (quote?.isEmpty == false) ? quote : quoteLabel
+        let stream = AIService.shared.streamReply(to: trimmed, context: aiContext)
 
         Task { @MainActor in
             var acc = ""

@@ -165,13 +165,31 @@ public struct BottomSearchBarView: View {
         .shadow(color: .black.opacity(0.20), radius: 26, y: 10)
     }
 
-    private var canSend: Bool { !text.trimmingCharacters(in: .whitespaces).isEmpty }
+    /// There is an active quote (ink crop and/or its captured content).
+    private var hasQuote: Bool {
+        reader.quotedAnnotationLabel != nil
+            || reader.quotedAnnotationImage != nil
+            || !(reader.quotedAnnotationText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var canSend: Bool {
+        !text.trimmingCharacters(in: .whitespaces).isEmpty || hasQuote
+    }
 
     private func send() {
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return }
+        let quoteText = reader.quotedAnnotationText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let quote = hasQuote
+        guard !q.isEmpty || quote else { return }
         SpeechService.shared.stop()
-        reader.sendAiMessage(q, context: reader.quotedAnnotationLabel)
+        // Prefer the real quoted content; fall back to its label so the model at
+        // least knows what was referenced.
+        let context = quote
+            ? ((quoteText?.isEmpty == false) ? quoteText : reader.quotedAnnotationLabel)
+            : nil
+        reader.sendAiMessage(q,
+                             context: context,
+                             quoteLabel: quote ? reader.quotedAnnotationLabel : nil)
         reader.clearQuote()
         text = ""
         focused = false

@@ -188,11 +188,18 @@ public struct AIMessage: Codable, Identifiable, Equatable {
     public var model: String?
     public var contextType: String?
     public var contextId: String?
+    /// Quoted content attached to a user message (e.g. the ink/page text the
+    /// user referenced with “Ask GPT”), shown in the panel and sent to the LLM.
+    public var quoteText: String?
+    /// Short label for the quoted content (e.g. “手写笔迹截选 · 第 3 页”).
+    public var quoteLabel: String?
     public init(id: String = UUID().uuidString, role: MessageRole, content: String,
                 timestamp: String, model: String? = nil,
-                contextType: String? = nil, contextId: String? = nil) {
+                contextType: String? = nil, contextId: String? = nil,
+                quoteText: String? = nil, quoteLabel: String? = nil) {
         self.id = id; self.role = role; self.content = content; self.timestamp = timestamp
         self.model = model; self.contextType = contextType; self.contextId = contextId
+        self.quoteText = quoteText; self.quoteLabel = quoteLabel
     }
 }
 
