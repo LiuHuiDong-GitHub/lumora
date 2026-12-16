@@ -180,6 +180,21 @@ public final class PDFKitDocumentService {
         return pageText
     }
 
+    /// OCR the region under an ink annotation. Used for scanned pages (no text
+    /// layer) so the quoted context is never just a label — the model receives
+    /// the actual printed text / formula beneath the strokes.
+    public func ocrTextUnder(_ annotation: Annotation) -> String? {
+        guard let img = annotationCropImage(annotation, maxWidth: 1400) else { return nil }
+        #if canImport(AppKit)
+        var rect = NSRect(origin: .zero, size: img.size)
+        guard let cg = img.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return nil }
+        #elseif canImport(UIKit)
+        guard let cg = img.cgImage else { return nil }
+        #endif
+        let text = OCRTextService.recognizeText(cg).trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
     // MARK: Search
 
     public func search(query: String, scope: SearchScope, currentPage: Int) -> [SearchResult] {

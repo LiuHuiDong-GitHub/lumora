@@ -684,10 +684,13 @@ public final class ReaderState {
 
         // Capture the actual quoted content so the panel can show it and the LLM
         // can use it as context. Text annotations carry their text directly;
-        // ink annotations fall back to the page's text layer / OCR.
+        // ink annotations use the page's text layer, then the whole-page OCR,
+        // and finally a background OCR of the region itself (scanned pages).
+        var alreadyHasText = false
         if annotation.kind == .text,
            let t = annotation.text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
             quotedAnnotationText = t
+            alreadyHasText = true
         } else {
             var content = pdfService?.textUnderAnnotation(annotation)
             if content?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
@@ -695,14 +698,30 @@ public final class ReaderState {
             }
             let trimmed = content?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             quotedAnnotationText = trimmed.isEmpty ? nil : trimmed
+            alreadyHasText = !trimmed.isEmpty
         }
 
         guard let service = pdfService else { return }
         Task.detached(priority: .userInitiated) {
             let img = service.annotationCropImage(annotation, maxWidth: 460)
+            // Scanned page with no cached OCR → recognize the region itself so
+            // the model still gets real content rather than only the label.
+            var ocrText: String? = nil
+            if !alreadyHasText {
+                ocrText = service.ocrTextUnder(annotation)
+            }
             await MainActor.run {
-                ReaderState.shared.quotedAnnotationImage = img
-                ReaderState.shared.aiPanelMode = .input
+                let s = ReaderState.shared
+                s.quotedAnnotationImage = img
+                if s.quotedAnnotationText == nil {
+                    if let ocrText {
+                        s.quotedAnnotationText = ocrText
+                    } else if let pageOCR = s.ocrTextByPage[annotation.pageNumber],
+                              !pageOCR.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        s.quotedAnnotationText = pageOCR
+                    }
+                }
+                s.aiPanelMode = .input
             }
         }
     }

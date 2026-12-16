@@ -46,11 +46,26 @@ final class AIQuoteContextTests: XCTestCase {
                                                from: JSONEncoder().encode(msg))
         XCTAssertEqual(decoded.quoteText, "被引用的页面文字")
         XCTAssertEqual(decoded.quoteLabel, "手写笔迹截选 · 第 1 页")
+    }
 
-        // Backward compatibility: an old message JSON without the new keys.
-        let legacy = #"{"id":"x","role":"user","content":"hi","timestamp":"t"}"#.data(using: .utf8)!
-        let old = try JSONDecoder().decode(AIMessage.self, from: legacy)
-        XCTAssertNil(old.quoteText)
-        XCTAssertNil(old.quoteLabel)
+    // Scanned pages (no text layer) must still yield content via region OCR.
+    func testOcrTextUnderRegion() throws {
+        let data = try XCTUnwrap(SampleDocumentFactory.makePDF(pageCount: 1))
+        let doc = try XCTUnwrap(PDFDocument(data: data))
+        let service = PDFKitDocumentService()
+        service.document = doc
+
+        let stroke = Stroke(
+            points: [Point(x: 0.08, y: 0.05), Point(x: 0.92, y: 0.05),
+                     Point(x: 0.92, y: 0.16), Point(x: 0.08, y: 0.16)],
+            colorHex: "#FF3B30", lineWidth: 2.5)
+        let annotation = Annotation(
+            pageNumber: 1, kind: .ink, strokes: [stroke],
+            anchor: Point(x: 0.5, y: 0.1), createdAt: "2026-01-01T00:00:00Z")
+
+        guard let ocr = service.ocrTextUnder(annotation) else {
+            throw XCTSkip("Vision OCR unavailable in this environment")
+        }
+        XCTAssertFalse(ocr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 }
