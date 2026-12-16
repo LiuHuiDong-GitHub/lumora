@@ -141,7 +141,9 @@ private func inline(_ text: String) -> AttributedString {
 }
 
 private func flattenInlineMath(_ text: String) -> String {
-    var t = text
+    // First wrap bare LaTeX / strip backtick-wrapped math so nothing leaks as
+    // "code", then flatten each math span to unicode.
+    var t = MathNormalizer.normalize(text)
     if t.contains("$$") { t = flattenMathSpans(t, pattern: #"\$\$(.+?)\$\$"#) }
     if t.contains("\\[") { t = flattenMathSpans(t, pattern: #"\\\[(.+?)\\\]"#) }
     if t.contains("\\(") { t = flattenMathSpans(t, pattern: #"\\\((.+?)\\\)"#) }
@@ -237,7 +239,16 @@ public struct MarkdownView: View {
                 }
             }
         case let .code(codeText, lang):
-            CodeBlockView(code: codeText, language: lang)
+            if Self.looksLikeLaTeX(codeText, lang: lang) {
+                // A fenced or inline block that is really a formula: typeset it
+                // instead of showing a monospace "code formula".
+                MathView(latex: MathNormalizer.stripMathDelimiters(codeText))
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 4)
+                    .textSelection(.enabled)
+            } else {
+                CodeBlockView(code: codeText, language: lang)
+            }
         case let .quote(content):
             HStack(alignment: .top, spacing: 8) {
                 RoundedRectangle(cornerRadius: 2).fill(Color.secondary.opacity(0.5)).frame(width: 3)
@@ -274,6 +285,19 @@ public struct MarkdownView: View {
             s = out
         }
         return s
+    }
+
+    /// Whether a fenced/inline code span is really a formula that should be
+    /// typeset (e.g. the model wrapped math in ``` or tagged it `latex`).
+    static func looksLikeLaTeX(_ code: String, lang: String?) -> Bool {
+        let l = (lang ?? "").lowercased()
+        if ["latex", "tex", "math", "katex"].contains(l) { return true }
+        if l.isEmpty && MathNormalizer.containsMathyCommand(code) {
+            // Avoid treating a real (multi-line) snippet that merely contains a
+            // backslash command as math.
+            return !code.contains("\n\n")
+        }
+        return false
     }
 
     /// Parses markdown into blocks. Internal (not private) so tests can verify

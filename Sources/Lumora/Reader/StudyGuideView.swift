@@ -431,16 +431,20 @@ struct VirtualStudyLayer: View {
                 ForEach(Array(reader.virtualPages.enumerated()), id: \.offset) { idx, cardIDs in
                     let displayIndex = reader.virtualInsertIndex + idx
                     if let rect = bridge.rect(forDisplayIndex: displayIndex),
-                       rect.intersects(visible) {
-                        // Both the PDF page and this virtual page take their zoom
-                        // ratio from the SAME value (`pdfView.scaleFactor`, mirrored
-                        // in `reader.zoomScale`) so they always scale in lockstep.
-                        let scale = bridge.pdfView?.scaleFactor ?? CGFloat(reader.zoomScale)
+                       rect.intersects(visible), logical.width > 0, logical.height > 0 {
+                        // Derive the scale from the injected blank page's ACTUAL
+                        // on-screen rect rather than assuming `logical × scaleFactor`.
+                        // `rect` already embodies PDFKit's real zoom (and any
+                        // cropBox/rotation differences), so the virtual page is
+                        // guaranteed to overlay its page in lock-step with the PDF
+                        // — including for re-opened documents. Axis-wise scale
+                        // also keeps non-uniform page boxes aligned.
+                        let sx = rect.width / logical.width
+                        let sy = rect.height / logical.height
                         StudyPageCard(cardIDs: cardIDs)
                             .frame(width: logical.width, height: logical.height)
-                            .scaleEffect(scale, anchor: .topLeading)
-                            .frame(width: logical.width * scale,
-                                   height: logical.height * scale,
+                            .scaleEffect(x: sx, y: sy, anchor: .topLeading)
+                            .frame(width: rect.width, height: rect.height,
                                    alignment: .topLeading)
                             .clipped()
                             .offset(x: rect.minX, y: rect.minY)
