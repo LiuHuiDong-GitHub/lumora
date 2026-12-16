@@ -16,6 +16,9 @@ struct ReaderView: View {
     @State private var sidebarShowTask: Task<Void, Never>?
     @State private var sidebarHideTask: Task<Void, Never>?
     @State private var pointerInRevealZone = false
+    @State private var revealHintVisible = false
+    @State private var revealHintTask: Task<Void, Never>?
+    @State private var revealHintY: CGFloat = 0
 
     var body: some View {
         GeometryReader { geo in
@@ -47,6 +50,7 @@ struct ReaderView: View {
             .frame(minWidth: 900, minHeight: 640)
             .ignoresSafeArea(.container, edges: .top)
             .overlay(dropHighlight)
+            .overlay(alignment: .topLeading) { sidebarRevealHint(geo: geo) }
             .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
                 guard let provider = providers.first else { return false }
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
@@ -58,7 +62,7 @@ struct ReaderView: View {
             .onContinuousHover { phase in
                 switch phase {
                 case .active(let point):
-                    updateSidebarHover(x: point.x, width: geo.size.width)
+                    updateSidebarHover(x: point.x, y: point.y, width: geo.size.width)
                 case .ended:
                     scheduleSidebarHide()
                 }
@@ -69,6 +73,7 @@ struct ReaderView: View {
                 removeScrollForwarder()
                 sidebarShowTask?.cancel()
                 sidebarHideTask?.cancel()
+                revealHintTask?.cancel()
             }
             .sheet(item: Binding(
                 get: { reader.notesPanelPage.map { NotePage(id: $0) } },
@@ -249,7 +254,7 @@ struct ReaderView: View {
     /// A left-edge strip supports a dwell-to-open. While the pointer is over the
     /// sidebar itself nothing hides; once it leaves the sidebar area we hide it
     /// after a 1.5s grace period.
-    private func updateSidebarHover(x: CGFloat, width: CGFloat) {
+    private func updateSidebarHover(x: CGFloat, y: CGFloat, width: CGFloat) {
         let inRevealZone = x >= 0 && x <= width * 0.03
 
         if inRevealZone || isOverSidebar(x) {
@@ -259,6 +264,14 @@ struct ReaderView: View {
 
             if inRevealZone && !reader.sidebarVisible {
                 pointerInRevealZone = true
+                revealHintY = y
+                if !revealHintVisible, revealHintTask == nil {
+                    revealHintTask = Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(0.5))
+                        guard !Task.isCancelled, pointerInRevealZone else { return }
+                        withAnimation(.easeOut(duration: 0.12)) { revealHintVisible = true }
+                    }
+                }
                 sidebarShowTask?.cancel()
                 sidebarShowTask = Task { @MainActor in
                     try? await Task.sleep(for: .seconds(1.5))
@@ -268,12 +281,40 @@ struct ReaderView: View {
             } else {
                 pointerInRevealZone = false
                 sidebarShowTask?.cancel()
+                hideRevealHint()
             }
         } else {
             // Slid out of the sidebar area → hide 1.5s later (if still open).
             pointerInRevealZone = false
             sidebarShowTask?.cancel()
+            hideRevealHint()
             scheduleSidebarHide()
+        }
+    }
+
+    private func hideRevealHint() {
+        revealHintTask?.cancel()
+        revealHintTask = nil
+        if revealHintVisible { withAnimation(.easeOut(duration: 0.10)) { revealHintVisible = false } }
+    }
+
+    /// Hover hint shown beside the left-edge sidebar-reveal strip (0.5s dwell).
+    @ViewBuilder private func sidebarRevealHint(geo: GeometryProxy) -> some View {
+        if revealHintVisible, !reader.sidebarVisible, reader.hasDocument {
+            Text(l10n.t("展开目录"))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.12)))
+                .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+                .allowsHitTesting(false)
+                .offset(x: max(0, geo.size.width * 0.03) + 8,
+                        y: min(max(8, revealHintY - 12), geo.size.height - 32))
+                .transition(.opacity)
         }
     }
 

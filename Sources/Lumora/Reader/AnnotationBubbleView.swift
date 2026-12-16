@@ -32,6 +32,8 @@ struct AnnotationBubbleView: View {
             // macOS-style close button (shrunk to ~2/3)
             Button {
                 reader.deleteAnnotation(annotation.id)
+                // Deleting the stroke finishes the ink action → leave the tool.
+                reader.exitTool()
             } label: {
                 ZStack {
                     Circle().fill(Color(red: 1.0, green: 0.373, blue: 0.341)) // #FF5F57

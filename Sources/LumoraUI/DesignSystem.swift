@@ -92,6 +92,9 @@ extension Image {
 
 // MARK: - Shared view modifiers
 
+/// Which side of the anchor the hover tooltip pops out on.
+public enum TipSide { case leading, trailing }
+
 public extension View {
     /// macOS tooltip; no-op on iPad.
     @ViewBuilder func pointerHelp(_ text: String) -> some View {
@@ -102,11 +105,71 @@ public extension View {
         #endif
     }
 
+    /// Custom hover tooltip that appears after `delay` (default 0.5s) instead of
+    /// the slow system `.help`. `side` picks which edge the bubble pops out on.
+    func hoverTip(_ text: String, side: TipSide = .leading, delay: Double = 0.5) -> some View {
+        modifier(HoverTipModifier(text: text, side: side, delay: delay))
+    }
+
     func hoverHighlight(_ isHovered: Bool, radius: CGFloat = 8) -> some View {
         background(
             RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .fill(isHovered ? Lumora.Palette.hover : Color.clear)
         )
+    }
+}
+
+/// Renders a small floating text bubble beside its anchor after a short hover
+/// dwell (0.5s), without stealing focus or clipping the underlying UI.
+struct HoverTipModifier: ViewModifier {
+    let text: String
+    let side: TipSide
+    let delay: Double
+
+    @State private var hovering = false
+    @State private var visible = false
+    @State private var showTask: Task<Void, Never>?
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { isIn in
+                hovering = isIn
+                showTask?.cancel()
+                if isIn, !text.isEmpty {
+                    showTask = Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(delay))
+                        guard !Task.isCancelled, hovering else { return }
+                        withAnimation(.easeOut(duration: 0.12)) { visible = true }
+                    }
+                } else {
+                    withAnimation(.easeOut(duration: 0.10)) { visible = false }
+                }
+            }
+            .onDisappear { showTask?.cancel() }
+            .overlay(alignment: side == .leading ? .leading : .trailing) {
+                if visible, !text.isEmpty {
+                    bubble
+                        .alignmentGuide(side == .leading ? .leading : .trailing) { d in
+                            side == .leading ? d[.trailing] + 8 : d[.leading] - 8
+                        }
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
+            }
+    }
+
+    private var bubble: some View {
+        Text(text)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.12)))
+            .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
     }
 }
 
@@ -230,6 +293,6 @@ public struct GlassCircleButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-        .pointerHelp(help ?? "")
+        .hoverTip(help ?? "")
     }
 }

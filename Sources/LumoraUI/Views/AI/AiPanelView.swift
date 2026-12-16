@@ -18,7 +18,7 @@ public struct AiPanelView: View {
             ZStack {
                 switch reader.aiPanelMode {
                 case .bottom:
-                    backdrop
+                    dismissCatcher
                     // Leaves a small gap to the top; taller than before (+18%).
                     panel(width: min(geo.size.width - 120, 760),
                           height: min(geo.size.height * 0.82 * 1.18, geo.size.height * 0.97),
@@ -27,10 +27,14 @@ public struct AiPanelView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 case .side:
+                    // Floating rail: no dimming backdrop, so the PDF on the left
+                    // stays bright and interactive. The spacer carries no hit
+                    // testing, letting clicks reach the page underneath.
                     HStack(spacing: 0) {
-                        backdrop
+                        Spacer(minLength: 0)
                         sideRail(in: geo)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
                 default:
                     EmptyView()
@@ -41,10 +45,11 @@ public struct AiPanelView: View {
         .animation(.spring(response: 0.42, dampingFraction: 0.86), value: reader.aiPanelMode)
     }
 
-    private var backdrop: some View {
-        Color.black.opacity(0.12)
+    /// Invisible tap-catcher (no dimming) so the panel still reads as a floating
+    /// card while an outside click collapses it.
+    private var dismissCatcher: some View {
+        Color.clear
             .contentShape(Rectangle())
-            // Clicking outside the panel shrinks it back to the middle-bottom pill.
             .onTapGesture { reader.aiPanelMode = .collapsed }
     }
 
@@ -120,7 +125,7 @@ public struct AiPanelView: View {
             .popover(isPresented: $showHistory, arrowEdge: .top) {
                 AiHistoryPopover(onClose: { showHistory = false })
             }
-            .pointerHelp(l10n.t("聊天历史"))
+            .hoverTip(l10n.t("聊天历史") + " · " + l10n.t("Esc 键退出"))
         }
     }
 
@@ -145,7 +150,7 @@ public struct AiPanelView: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .pointerHelp(help)
+        .hoverTip(help + " · " + l10n.t("Esc 键退出"))
     }
 
     /// ChatGPT-web-like surface: solid white (light) / near-black (dark).
