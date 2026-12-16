@@ -34,34 +34,82 @@ public extension Lumora {
             endPoint: .bottomTrailing
         )
 
-        /// 最底层画面：渐变 + 两处柔和明暗，让毛玻璃有东西可以“糊”。
+        /// 整窗底板用的照片（森林雾景，随 App 打包）。
+        public static let backgroundImageName = "glass_background"
+
+        /// 照片上盖的白雾强度：既要看得见雾林，又要保证文字可读、
+        /// 页面纯白不被花底干扰。
+        public static let veilOpacity: Double = 0.52
+
+        /// 最底层画面：照片铺满整窗 + 白雾 + 极淡渐变（给毛玻璃层提供明暗）。
         @ViewBuilder
         public static var backdrop: some View {
             ZStack {
-                gradient
-
-                // 左上柔光（亮）
-                RadialGradient(colors: [Color.white.opacity(0.85), Color.white.opacity(0)],
-                               center: .init(x: 0.22, y: 0.12),
-                               startRadius: 8, endRadius: 520)
-                // 右下冷光（暗一点）
-                RadialGradient(colors: [coolGlow.opacity(0.65), coolGlow.opacity(0)],
-                               center: .init(x: 0.86, y: 0.92),
-                               startRadius: 8, endRadius: 620)
+                if let image = swiftUIBackgroundImage {
+                    image
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .overlay(Color.white.opacity(veilOpacity))
+                        .overlay(gradient.opacity(0.35))
+                } else {
+                    gradient
+                    RadialGradient(colors: [Color.white.opacity(0.85), Color.white.opacity(0)],
+                                   center: .init(x: 0.22, y: 0.12),
+                                   startRadius: 8, endRadius: 520)
+                    RadialGradient(colors: [coolGlow.opacity(0.65), coolGlow.opacity(0)],
+                                   center: .init(x: 0.86, y: 0.92),
+                                   startRadius: 8, endRadius: 620)
+                }
             }
+            .clipped()
         }
+
+        /// SwiftUI 用的底板照片。
+        public static var swiftUIBackgroundImage: Image? {
+            #if canImport(AppKit)
+            return platformBackgroundImage.map { Image(nsImage: $0) }
+            #elseif canImport(UIKit)
+            return platformBackgroundImage.map { Image(uiImage: $0) }
+            #else
+            return nil
+            #endif
+        }
+
+        #if canImport(AppKit)
+        /// AppKit 用的底板照片（`Resources/glass_background.jpeg`）。
+        public static var platformBackgroundImage: NSImage? {
+            guard let url = Bundle.module.url(forResource: backgroundImageName, withExtension: "jpeg"),
+                  let image = NSImage(contentsOf: url) else { return nil }
+            return image
+        }
+        #endif
     }
 
     // MARK: PDF 画布底色（毛玻璃主题的阅读区）
 
     #if canImport(AppKit)
-    /// PDFKit 会把 `backgroundColor` 之外的地方画成不透明白/灰，`clear` 无效；
-    /// 所以用「渐变图案色」当 PDFView 的背景：页面仍是纯白，页面周围是浅灰蓝渐变。
+
+    /// PDFKit 会把背景画成不透明层（`clear` 无效），所以把「照片 + 白雾」
+    /// 预渲染成图案色当阅读区底色：页面仍是纯白，页边就是同一张照片。
     public static func pdfBackgroundColor(size: CGSize) -> NSColor {
-        guard size.width > 1, size.height > 1 else { return NSColor(srgbRed: 0.93, green: 0.94, blue: 0.96, alpha: 1) }
+        guard size.width > 1, size.height > 1 else {
+            return NSColor(srgbRed: 0.93, green: 0.94, blue: 0.96, alpha: 1)
+        }
         let image = NSImage(size: size)
         image.lockFocus()
-        if let ctx = NSGraphicsContext.current?.cgContext {
+        if let photo = GlassCanvas.platformBackgroundImage, let ctx = NSGraphicsContext.current {
+            // 等比铺满（aspect fill），与整窗底板一致。
+            let target = CGRect(origin: .zero, size: size)
+            let scale = max(size.width / photo.size.width, size.height / photo.size.height)
+            let drawSize = CGSize(width: photo.size.width * scale, height: photo.size.height * scale)
+            let drawRect = CGRect(x: (size.width - drawSize.width) / 2,
+                                  y: (size.height - drawSize.height) / 2,
+                                  width: drawSize.width, height: drawSize.height)
+            photo.draw(in: drawRect)
+            ctx.cgContext.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1,
+                                               alpha: GlassCanvas.veilOpacity))
+            ctx.cgContext.fill(target)
+        } else if let ctx = NSGraphicsContext.current?.cgContext {
             let colors = [
                 CGColor(srgbRed: 240/255, green: 244/255, blue: 249/255, alpha: 1),
                 CGColor(srgbRed: 231/255, green: 237/255, blue: 245/255, alpha: 1),
@@ -104,11 +152,11 @@ public extension Lumora {
         switch layer {
         case .sidebar:
             // 半透明毛玻璃：比顶栏更实一点，带细线与投影 → 悬浮感。
-            return GlassLayerSpec(materialName: "thinMaterial", whiteTint: 0.10,
+            return GlassLayerSpec(materialName: "thinMaterial", whiteTint: 0.34,
                                   hairline: true, shadowRadius: 14)
         case .toolbar:
             // 超薄毛玻璃：最轻，只留一层薄雾与底部细线。
-            return GlassLayerSpec(materialName: "ultraThinMaterial", whiteTint: 0.04,
+            return GlassLayerSpec(materialName: "ultraThinMaterial", whiteTint: 0.22,
                                   hairline: true, shadowRadius: 0)
         }
     }

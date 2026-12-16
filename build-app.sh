@@ -84,6 +84,8 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <string>NSApplication</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Lumora 需要使用麦克风，以便在 AI 问答中实时语音输入。</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Lumora 需要使用相机，以便通过 iPhone 或 iPad 的连续互通拍照 / 扫描文档。</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Lumora 需要使用语音识别，将你的语音实时转写为文字。</string>
     <key>CFBundleDocumentTypes</key>

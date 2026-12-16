@@ -239,8 +239,21 @@ final class AppController: NSObject, NSApplicationDelegate {
         // 连续互通：在主菜单常驻「从 iPhone 或 iPad 添加」。macOS 会在显示菜单时
         // 把它替换成附近 iPad / iPhone 的子菜单 —— 前提是响应链上真的有人实现
         // `NSServicesMenuRequestor`，也就是下面那个 extension（AppController 常驻
-        // 响应链末端）。
-        PencilDeviceMenu.installInMainMenu()
+        // 响应链末端）。SwiftUI 会重建主菜单，所以用常驻器自动补回。
+        // 连续互通是走 Services 的：App 必须先声明自己能接收哪些粘贴板类型，
+        // 系统才会把附近的 iPhone / iPad 作为可用的「服务提供者」列出来。
+        NSApp.registerServicesMenuSendTypes([.png, .tiff],
+                                            returnTypes: [.png, .tiff, .pdf, .fileURL])
+
+        PencilDeviceMenu.startMainMenuInstaller()
+
+        // 体检钩子：LUMORA_MENU_PROBE=1 时打开一次菜单，确认系统是否注入设备子菜单。
+        if ProcessInfo.processInfo.environment["LUMORA_MENU_PROBE"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                ContinuityMenuInstaller.shared.dumpMainMenu()
+                ContinuityMenuInstaller.shared.probeSystemInjection()
+            }
+        }
     }
 
     /// Flush any pending debounced auto-save before the app quits.
@@ -288,6 +301,19 @@ final class AppController: NSObject, NSApplicationDelegate {
 // MARK: - 连续互通（iPhone / iPad 速绘、拍照、扫描）
 
 extension AppController: NSServicesMenuRequestor {
+    /// 协议里的标准方法（`readSelectionFromPasteboard:`）——系统两种都可能调。
+    @objc(readSelectionFromPasteboard:)
+    func readSelection(from pboard: NSPasteboard) -> Bool {
+        for type in [NSPasteboard.PasteboardType.png, .tiff] + (pboard.types ?? []) {
+            if let data = pboard.data(forType: type), NSImage(data: data) != nil {
+                let png = PencilDeviceMenu.pngData(from: data)
+                Task { @MainActor in ReaderState.shared.receiveContinuitySketch(png) }
+                return true
+            }
+        }
+        return false
+    }
+
     /// 系统通过连续互通把图像交给我们（速绘 / 拍照 / 扫描文档）。
     /// 直接铺进手稿并写回 `.lumora`，不需要用户再点任何东西。
     // 选择器必须写成 `readSelectionFromPasteboard:ofType:` —— 这是连续互通

@@ -80,6 +80,99 @@ final class PencilDeviceTests: XCTestCase {
         XCTAssertTrue(PencilDeviceMenu.menuContainsContinuityItem(mainMenu))
     }
 
+    /// SwiftUI 会频繁重建主菜单（.commands 里的状态一变就重建），一次性注入会被冲掉。
+    /// 常驻器必须在菜单重建后把那一项补回来，否则设备列表永远不出现。
+    func testContinuityItemSurvivesMainMenuRebuild() {
+        func makeMainMenu() -> NSMenu {
+            let menu = NSMenu(title: "Main")
+            let edit = NSMenuItem(title: "编辑", action: nil, keyEquivalent: "")
+            edit.submenu = NSMenu(title: "编辑")
+            menu.addItem(edit)
+            return menu
+        }
+
+        let first = makeMainMenu()
+        ContinuityMenuInstaller.shared.ensureContinuityItem(in: first)
+        XCTAssertNotNil(ContinuityMenuInstaller.findContinuityItem(in: first))
+
+        // 模拟 SwiftUI 重建：整棵菜单换新，注入项消失 → 必须能补回。
+        let rebuilt = makeMainMenu()
+        XCTAssertNil(ContinuityMenuInstaller.findContinuityItem(in: rebuilt), "前提：新菜单里还没有")
+        ContinuityMenuInstaller.shared.ensureContinuityItem(in: rebuilt)
+
+        let restored = ContinuityMenuInstaller.findContinuityItem(in: rebuilt)
+        XCTAssertNotNil(restored, "菜单重建后必须自动补回连续互通项")
+        XCTAssertEqual(restored?.action, PencilDeviceMenu.continuityAction)
+        XCTAssertNil(restored?.target, "仍然必须是 target = nil（走响应链）")
+
+        // 幂等：再来一次不会重复。
+        ContinuityMenuInstaller.shared.ensureContinuityItem(in: rebuilt)
+        let count = rebuilt.items.flatMap { [$0] + ($0.submenu?.items ?? []) }
+            .filter { $0.action == PencilDeviceMenu.continuityAction }.count
+        XCTAssertEqual(count, 1)
+    }
+
+    /// 系统没注入设备时，弹窗里要明说（用户就不会以为按钮坏了）。
+    func testPopupMenuExplainsWhenNoDeviceSubmenuWasInjected() throws {
+        let menu = PencilDeviceMenu.shared.makeMenu()
+        let continuity = try XCTUnwrap(menu.items.first { $0.action == PencilDeviceMenu.continuityAction })
+        XCTAssertNil(continuity.submenu)
+
+        PencilDeviceMenu.shared.menuNeedsUpdate(menu)
+        let hint = menu.items.first { $0.title.contains("系统还没给设备列表") }
+        XCTAssertNotNil(hint, "系统没注入设备时应给出说明")
+        XCTAssertEqual(hint?.isEnabled, false, "说明项不可点")
+
+        // 系统注入后（有了设备子菜单），说明项要撤掉。
+        continuity.submenu = NSMenu(title: "从 iPhone 或 iPad 添加")
+        PencilDeviceMenu.shared.menuNeedsUpdate(menu)
+        XCTAssertNil(menu.items.first { $0.title.contains("系统还没给设备列表") })
+    }
+
+    func testDedupeKeepsOnlyTheSystemInjectedItem() {
+        let mainMenu = NSMenu(title: "Main")
+        let edit = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
+        edit.submenu = NSMenu(title: "Edit")
+        mainMenu.addItem(edit)
+
+        // 我们补的那一项；系统接管后会给它加上设备子菜单、并把标题换成占位串。
+        let taken = PencilDeviceMenu.makeContinuityItem()
+        taken.title = "<<Import From Device - unlocalized>>"
+        taken.submenu = NSMenu(title: "设备")
+        taken.submenu!.addItem(NSMenuItem(title: "Take Photo", action: nil, keyEquivalent: ""))
+        edit.submenu!.addItem(taken)
+        // 常驻器若没认出上面那一项，就会再补一个“死”副本 —— 正是要清掉的东西。
+        let stray = PencilDeviceMenu.makeContinuityItem()
+        edit.submenu!.addItem(stray)
+
+        ContinuityMenuInstaller.shared.ensureContinuityItem(in: mainMenu)
+
+        let family = edit.submenu!.items.filter { ContinuityMenuInstaller.isContinuityChild($0) }
+        XCTAssertEqual(family.count, 1, "只应保留一项，避免出现点了没反应的死菜单项")
+        XCTAssertNotNil(family.first?.submenu, "保留的应是系统接管、带设备列表的那一项")
+        XCTAssertEqual(family.first?.title, "从 iPhone 或 iPad 添加", "占位标题要换成人话")
+    }
+
+    func testPopupMirrorsTheSystemDeviceList() {
+        // 假设主菜单里已有系统给的设备列表：弹窗应把它复制过来。
+        let systemMenu = NSMenu(title: "系统设备")
+        systemMenu.addItem(NSMenuItem(title: "Take Photo", action: nil, keyEquivalent: ""))
+        systemMenu.addItem(NSMenuItem(title: "Scan Documents", action: nil, keyEquivalent: ""))
+        systemMenu.addItem(NSMenuItem(title: "Add Sketch", action: nil, keyEquivalent: ""))
+        ContinuityMenuInstaller.shared.debugOverrideSystemSubmenu = systemMenu
+        defer { ContinuityMenuInstaller.shared.debugOverrideSystemSubmenu = nil }
+
+        let menu = PencilDeviceMenu.shared.makeMenu()
+        PencilDeviceMenu.shared.menuNeedsUpdate(menu)
+
+        let continuity = menu.items.first { PencilDeviceMenu.isContinuityMenuItem($0) }
+        let kids = continuity?.submenu?.items.map(\.title) ?? []
+        XCTAssertEqual(kids, ["Take Photo", "Scan Documents", "Add Sketch"],
+                       "手稿里的弹窗应能看到和菜单栏一样的设备/功能列表")
+        XCTAssertNil(menu.items.first { $0.title.contains("系统还没给设备列表") },
+                     "有设备列表时不要再提示")
+    }
+
     // MARK: 收到设备图像
 
     func testReceivingSketchOpensHandwritingTabAndStoresPendingImage() throws {
@@ -199,7 +292,7 @@ final class PencilDeviceTests: XCTestCase {
         state.openNotePanel(annotationID: target.annotationID, page: 2)
         state.notePanelMode = .handwriting
 
-        func bottomCenterInk(hovering: Bool) throws -> Int {
+        func render(hovering: Bool) throws -> Bitmap {
             let panel = NotePanelView(bounds: bounds, genieTarget: nil, onClosed: {},
                                       pretendHoveringCanvas: hovering)
                 .environment(state)
@@ -213,22 +306,38 @@ final class PencilDeviceTests: XCTestCase {
             pump(host, window, 0.12)
             let bm = try snapshot(host)
             window.orderOut(nil)
-
-            let rect = NotePanelFrame.centered(in: bounds).rect
-            let centerX = Int(rect.midX) * 2
-            let bottom = Int(rect.maxY - 14) * 2
-            var ink = 0
-            for y in (bottom - 70)..<bottom {
-                for x in (centerX - 150)..<(centerX + 150) where bm.lum(x, y) < 140 { ink += 1 }
-            }
-            return ink
+            return bm
         }
 
-        let idle = try bottomCenterInk(hovering: false)
-        let hovered = try bottomCenterInk(hovering: true)
-        XCTAssertGreaterThan(hovered, 40,
-                             "悬停手稿区后底部居中应露出设备按钮（文字像素 \(hovered)）")
-        XCTAssertLessThan(idle, 10, "未悬停时不该有按钮（文字像素 \(idle)）")
+        let idle = try render(hovering: false)
+        let hovered = try render(hovering: true)
+
+        // 逐像素比对两次渲染：只有「按钮出现」这一处会变。
+        let rect = NotePanelFrame.centered(in: bounds).rect
+        let bandTop = Int(rect.maxY - 84) * 2
+        let bandBottom = Int(rect.maxY - 8) * 2
+        let bandLeft = Int(rect.midX - 150) * 2
+        let bandRight = Int(rect.midX + 150) * 2
+
+        func changedPixels(_ box: (Int, Int, Int, Int)) -> Int {
+            var count = 0
+            for y in box.1..<box.3 {
+                for x in box.0..<box.2
+                where abs(idle.lum(x, y) - hovered.lum(x, y)) > 12 { count += 1 }
+            }
+            return count
+        }
+
+        let inBand = changedPixels((bandLeft, bandTop, bandRight, bandBottom))
+        // 对照：手稿区顶部同样大小的一块，应该几乎没变化。
+        let controlTop = Int(rect.minY + 90) * 2
+        let controlBottom = Int(rect.minY + 166) * 2
+        let control = changedPixels((bandLeft, controlTop, bandRight, controlBottom))
+
+        XCTAssertGreaterThan(inBand, 400,
+                             "悬停手稿区后，底部居中应出现设备按钮（变化像素 \(inBand)）")
+        XCTAssertGreaterThan(inBand, control * 4 + 100,
+                             "变化应集中在底部居中（底部 \(inBand) vs 对照 \(control)）")
     }
 
     func testHoverPickerSwitchesContentImmediatelyAtZeroDelay() {
