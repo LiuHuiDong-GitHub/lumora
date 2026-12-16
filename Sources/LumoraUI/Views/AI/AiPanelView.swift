@@ -217,6 +217,7 @@ public struct AiPanelView: View {
             }
             .buttonStyle(.plain)
             .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
+            .hoverTip(l10n.t("发送"))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
