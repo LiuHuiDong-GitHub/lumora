@@ -28,10 +28,12 @@ struct VirtualStudyLayer: View {
                         let sx = rect.width / logical.width
                         let sy = rect.height / logical.height
                         StudyDeckView(cardIDs: cardIDs) { height in
-                            // Trim the injected page to the deck's last line: the
-                            // scroll position is preserved across the rebuild.
-                            bridge.preservingScroll {
-                                reader.updateVirtualPageContentHeight(height)
+                            // 报告内容高度 → 裁剪注入页。放到下一个 runloop 处理，
+                            // 避免在 SwiftUI 更新过程中同步改状态触发未定义行为。
+                            DispatchQueue.main.async {
+                                bridge.preservingScroll {
+                                    reader.updateVirtualPageContentHeight(height)
+                                }
                             }
                         }
                         .frame(width: logical.width, height: logical.height)
