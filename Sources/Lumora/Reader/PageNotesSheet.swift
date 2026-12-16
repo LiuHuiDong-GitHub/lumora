@@ -1,9 +1,6 @@
 import SwiftUI
 import LumoraCore
 
-/// Identifiable wrapper so a page number can drive `.sheet(item:)`.
-struct NotePage: Identifiable { let id: Int }
-
 private struct DashedLine: Shape {
     func path(in rect: CGRect) -> Path {
         var p = Path()
@@ -146,71 +143,5 @@ private struct InkThumb: View {
             }
             .frame(width: size, height: size)
         }
-    }
-}
-
-/// Lists (and lets you edit) the notes on a single page.
-struct PageNotesSheet: View {
-    @Environment(ReaderState.self) private var reader
-    @ObservedObject private var l10n = L10n.shared
-    @Environment(\.dismiss) private var dismiss
-    let page: Int
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label("\(l10n.t("第")) \(page) \(l10n.t("页笔记"))", systemImage: "note.text")
-                    .font(.headline)
-                Spacer()
-                Button(l10n.t("完成")) { dismiss() }
-                    .keyboardShortcut(.defaultAction)
-            }
-
-            let pageNotes = reader.notes(onPage: page)
-            if pageNotes.isEmpty {
-                Text(l10n.t("这一页还没有笔记"))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        ForEach(pageNotes) { note in
-                            NoteCard(note: note)
-                        }
-                    }
-                }
-            }
-        }
-        .padding(18)
-        .frame(width: 440, height: 380)
-    }
-}
-
-private struct NoteCard: View {
-    @Environment(ReaderState.self) private var reader
-    let note: Note
-    @State private var text: String
-
-    init(note: Note) {
-        self.note = note
-        _text = State(initialValue: note.content)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(String(note.createdAt.prefix(10)))
-                .font(.caption2).foregroundStyle(.tertiary)
-            TextEditor(text: $text)
-                .font(.system(size: 13))
-                .scrollContentBackground(.hidden)
-                .frame(minHeight: 70)
-                .padding(6)
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 6))
-                .onChange(of: text) { _, v in
-                    reader.updateNote(id: note.id, content: v)
-                }
-        }
-        .padding(10)
-        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
     }
 }

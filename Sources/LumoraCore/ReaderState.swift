@@ -489,12 +489,111 @@ public final class ReaderState {
         return items + outline
     }
 
-    // MARK: - Notes panel (page comment markers)
+    // MARK: - Floating note panel
 
-    /// When non-nil, the note panel sheet is shown for this 1-based page.
-    public var notesPanelPage: Int?
-    public func openNotesPanel(page: Int) { notesPanelPage = max(1, page) }
-    public func closeNotesPanel() { notesPanelPage = nil }
+    /// What the floating note panel is currently editing; nil means closed.
+    public var notePanel: NotePanelTarget?
+    /// Persisted panel geometry; restored from `.lumora` and debounced back to
+    /// disk whenever the user moves / resizes the panel.
+    public var notePanelFrame: NotePanelFrame = .default
+    /// Phase driving the minimise (genie) animation: hidden → open → minimizing.
+    public var notePanelPhase: NotePanelPhase = .hidden
+
+    /// Open the floating panel for an ink annotation's note; creates a blank
+    /// note on demand when the user actually adds content.
+    public func openNotePanel(annotationID: String, page: Int) {
+        guard notePanelPhase != .minimizing else { return }
+        notePanel = NotePanelTarget(annotationID: annotationID, pageNumber: page)
+        notePanelPhase = .open
+    }
+
+    /// Open the panel anchored to a page (right-edge marker); the page's own
+    /// note is found/created by its page-level anchor id.
+    public func openNotesPanel(page: Int) {
+        openNotePanel(annotationID: NotePanelTarget.pageAnchor(page), page: page)
+    }
+
+    /// Close the floating panel now (no animation — used for discard paths).
+    public func closeNotePanel() {
+        notePanel = nil
+        notePanelPhase = .hidden
+    }
+
+    /// User asked to close: minimise into the right-edge note marker with a
+    /// genie animation. The panel view flushes its draft first, then calls
+    /// `closeNotePanel()` when the animation ends.
+    public func requestCloseNotePanel() {
+        guard notePanel != nil, notePanelPhase == .open else { return }
+        notePanelPhase = .minimizing
+    }
+
+    /// Persisted size + position. `frame` is expected to be already clamped by
+    /// the interaction layer; it is clamped once more defensively.
+    public func updateNotePanelFrame(_ frame: NotePanelFrame, bounds: CGSize? = nil) {
+        notePanelFrame = bounds.map { frame.clamped(in: $0) } ?? frame
+        isDirty = true
+    }
+
+    // MARK: - Notes (storage)
+
+    /// The note bound to `target`, if one exists yet.
+    public func noteDraft(for target: NotePanelTarget) -> Note? {
+        if let exact = notes.first(where: { $0.annotationId == target.annotationID }) { return exact }
+        guard target.isPageAnchor else { return nil }
+        // Right-edge marker: edit the page's own note (the newest one) instead of
+        // creating a second note for the same page.
+        let pageNotes = notes(onPage: target.pageNumber)
+        return pageNotes.first { $0.annotationId == nil }
+            ?? pageNotes.max { $0.updatedAt < $1.updatedAt }
+    }
+
+    /// Write a full panel draft back to storage. `content` / `imageBase64s` /
+    /// `strokes` describe the panel's *entire* draft, so nil or empty means the
+    /// user removed that kind of content. Nothing at all ⇒ no empty note is
+    /// created, and an existing note that became empty is deleted.
+    @discardableResult
+    public func upsertNotePanel(target: NotePanelTarget,
+                                content: String?,
+                                source: NoteSource?,
+                                imageBase64s: [String]?,
+                                strokes: [Stroke]?) -> Note? {
+        let t = (content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let images = imageBase64s ?? []
+        let ink = strokes ?? []
+        let existing = noteDraft(for: target)
+
+        guard !t.isEmpty || !images.isEmpty || !ink.isEmpty else {
+            if let existing {
+                notes.removeAll { $0.id == existing.id }
+                updateOutlineMarkers()
+                isDirty = true
+            }
+            return nil
+        }
+
+        let now = ISO8601DateFormatter().string(from: Date())
+        if let existing, let i = notes.firstIndex(where: { $0.id == existing.id }) {
+            notes[i].content = t
+            if let source { notes[i].source = source }
+            notes[i].imageDataBase64s = images
+            notes[i].imageDataBase64 = images.first
+            notes[i].handwritingStrokes = ink
+            notes[i].updatedAt = now
+        } else {
+            let note = Note(pageNumber: target.pageNumber,
+                            annotationId: target.annotationID,
+                            content: t,
+                            source: source ?? .keyboard,
+                            imageDataBase64: images.first,
+                            imageDataBase64s: images,
+                            handwritingStrokes: ink,
+                            createdAt: now, updatedAt: now)
+            notes.append(note)
+        }
+        updateOutlineMarkers()
+        isDirty = true
+        return noteDraft(for: target)
+    }
 
     // MARK: - Navigation
 
@@ -824,12 +923,27 @@ public final class ReaderState {
         currentConversationID = conv.id
         aiPanelMode = .bottom
         clearQuotes()
+        isDirty = true
     }
 
     /// Select an earlier conversation from the history.
     public func selectConversation(_ id: String) {
         currentConversationID = id
         aiPanelMode = .bottom
+    }
+
+    /// Delete one conversation from the history. The change marks the document
+    /// dirty so the debounced auto-save rewrites the matching `.lumora` file.
+    public func deleteConversation(_ id: String) {
+        guard conversations.contains(where: { $0.id == id }) else { return }
+        conversations.removeAll { $0.id == id }
+
+        if currentConversationID == id || currentConversation() == nil {
+            // Fall back to the most recently updated thread; with none left the
+            // composer starts a fresh one on the next question.
+            currentConversationID = conversations.max(by: { $0.updatedAt < $1.updatedAt })?.id
+        }
+        isDirty = true
     }
 
     /// Append a quote from an ink annotation (supports several consecutively):
@@ -982,6 +1096,7 @@ public final class ReaderState {
         conversations[idx].messages.append(
             AIMessage(id: assistantID, role: .assistant, content: "",
                       timestamp: now, model: AIService.shared.chatModel))
+        isDirty = true
         isAiStreaming = true
         streamingMessageID = assistantID
 
@@ -1138,6 +1253,7 @@ public final class ReaderState {
             outline: outline, ocrTextByPage: [:],
             annotations: annotations, notes: notes, bookmarks: bookmarks,
             aiConversations: conversations, chunks: pdfChunks,
+            notePanelFrame: notePanelFrame,
             createdAt: now, updatedAt: now)
     }
 
@@ -1148,6 +1264,7 @@ public final class ReaderState {
         bookmarks = file.bookmarks
         conversations = file.aiConversations
         pdfChunks = file.chunks ?? []
+        if let frame = file.notePanelFrame { notePanelFrame = frame }
         isDirty = false
         updateOutlineMarkers()
     }

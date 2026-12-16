@@ -76,12 +76,34 @@ struct ReaderView: View {
                 sidebarHideTask?.cancel()
                 revealHintTask?.cancel()
             }
-            .sheet(item: Binding(
-                get: { reader.notesPanelPage.map { NotePage(id: $0) } },
-                set: { reader.notesPanelPage = $0?.id }
-            )) { page in
-                PageNotesSheet(page: page.id).environment(reader)
+        }
+    }
+
+    /// Where the genie animation flies to: the page's right-edge note marker, or
+    /// the right edge of the reading area when that page isn't on screen.
+    private func notePanelGenieAnchor(page: Int, in area: CGSize) -> CGPoint {
+        if let rect = bridge.pageRect(page) {
+            return CGPoint(x: rect.maxX - 32, y: rect.minY + 20)
+        }
+        return CGPoint(x: area.width - 34, y: area.height / 2)
+    }
+
+    /// Floating note panel + the click-outside-to-close catcher behind it.
+    @ViewBuilder private func notePanelHost() -> some View {
+        if reader.notePanel != nil {
+            GeometryReader { area in
+                ZStack(alignment: .topLeading) {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { reader.requestCloseNotePanel() }
+                    NotePanelView(bounds: area.size,
+                                  genieTarget: notePanelGenieAnchor(
+                                      page: reader.notePanel?.pageNumber ?? reader.currentPage,
+                                      in: area.size),
+                                  onClosed: {})
+                }
             }
+            .zIndex(50)
         }
     }
 
@@ -152,6 +174,7 @@ struct ReaderView: View {
                 && reader.currentPage <= study.firstChapterPage {
                 studyBanner
             }
+            notePanelHost()
         }
     }
 
@@ -182,6 +205,12 @@ struct ReaderView: View {
     private func installKeyMonitor() {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { event in
+            // Esc always minimises the floating note panel — even while the
+            // caret sits in its text editor.
+            if event.type == .keyDown, event.keyCode == 53, reader.notePanel != nil {
+                reader.requestCloseNotePanel()
+                return nil
+            }
             // Never swallow keys while the user is typing in a text field.
             if let responder = NSApp.keyWindow?.firstResponder, responder is NSTextView {
                 return event
@@ -334,46 +363,91 @@ struct ReaderView: View {
 // MARK: - Welcome / empty state
 
 private struct WelcomeView: View {
-    @Environment(ReaderState.self) private var reader
     @ObservedObject private var l10n = L10n.shared
 
     var body: some View {
-        VStack(spacing: 20) {
-            AppIconMark(size: 84)
-                .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
-
-            VStack(spacing: 6) {
-                Text("Lumora").font(.system(size: 26, weight: .semibold))
+        VStack(spacing: 24) {
+            VStack(spacing: 8) {
+                // 标题与下方说明使用同一档浅色，避免纯黑标题抢视觉重心。
+                Text("Lumora")
+                    .font(.system(size: 24, weight: .semibold))
+                    .tracking(0.5)
+                    .foregroundStyle(.secondary)
                 Text(l10n.t("PDF 书学习 AI 系统 · 阅读、标注、与 AI 对话"))
-                    .font(Lumora.Typo.body).foregroundStyle(.secondary)
-                Text(l10n.t("可直接将 PDF 拖拽到此窗口打开"))
-                    .font(Lumora.Typo.caption).foregroundStyle(.tertiary)
+                    .font(Lumora.Typo.body)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
             }
 
-            HStack(spacing: 12) {
-                Button {
-                    AppController.shared.openPDF()
-                } label: {
-                    Label(l10n.t("打开 PDF"), systemImage: "folder")
-                        .font(Lumora.Typo.body.weight(.medium))
-                        .padding(.horizontal, 18).padding(.vertical, 9)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-
-                Button {
-                    reader.loadSample()
-                } label: {
-                    Label(l10n.t("打开示例文档"), systemImage: "doc.text")
-                        .font(Lumora.Typo.body.weight(.medium))
-                        .padding(.horizontal, 18).padding(.vertical, 9)
-                }
-                .controlSize(.large)
-            }
+            OpenPDFDropZone(l10n: l10n)
         }
-        .padding(40)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(Color.primary.opacity(0.06)))
-        .shadow(color: .black.opacity(0.10), radius: 30, y: 12)
+    }
+}
+
+/// 整个虚线区域都是「打开 PDF」的命中区：点击弹出选择面板，也接受 PDF 拖入。
+private struct OpenPDFDropZone: View {
+    @ObservedObject var l10n: L10n
+    @State private var hover = false
+
+    private let zoneSize = CGSize(width: 400, height: 226)
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 18, style: .continuous) }
+
+    var body: some View {
+        Button {
+            AppController.shared.openPDF()
+        } label: {
+            VStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(hover ? Color.accentColor.opacity(0.10) : Color.primary.opacity(0.06))
+                        .frame(width: 56, height: 56)
+                    Image(systemName: "doc.badge.plus")
+                        .font(.system(size: 27, weight: .medium))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(hover ? Color.accentColor : Color.secondary)
+                }
+                .padding(.bottom, 2)
+
+                Text(l10n.t("打开 PDF"))
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(hover ? Color.accentColor : Color.primary)
+
+                Text(l10n.t("或把 PDF 文件拖到这里 · ⌘O"))
+                    .font(Lumora.Typo.caption)
+                    .foregroundStyle(.tertiary)
+            }
+            .frame(width: zoneSize.width, height: zoneSize.height)
+            .background(shape.fill(hover ? Color.accentColor.opacity(0.07) : Color.primary.opacity(0.03)))
+            .overlay(
+                shape.strokeBorder(
+                    hover ? Color.accentColor.opacity(0.95) : Color.primary.opacity(0.22),
+                    style: StrokeStyle(lineWidth: 1.6, dash: [8, 6])
+                )
+            )
+            .shadow(color: .black.opacity(hover ? 0.13 : 0.05),
+                    radius: hover ? 18 : 9, y: hover ? 8 : 3)
+            .scaleEffect(hover ? 1.012 : 1)
+            .contentShape(shape)
+        }
+        .buttonStyle(DropZoneButtonStyle())
+        .animation(.snappy(duration: 0.16), value: hover)
+        .onHover { inside in
+            guard inside != hover else { return }
+            hover = inside
+            if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+        }
+        .onDisappear { if hover { NSCursor.pop() } }
+        .accessibilityLabel(Text(l10n.t("打开 PDF")))
+        .accessibilityHint(Text(l10n.t("或把 PDF 文件拖到这里 · ⌘O")))
+    }
+}
+
+/// Plain label + subtle press-in feedback (macOS `.plain` gives none).
+private struct DropZoneButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.984 : 1)
+            .opacity(configuration.isPressed ? 0.94 : 1)
+            .animation(.linear(duration: 0.08), value: configuration.isPressed)
     }
 }

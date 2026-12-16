@@ -14,7 +14,6 @@ struct DrawOverlayView: View {
     let bridge: PDFSurfaceBridge
 
     @State private var currentPoints: [CGPoint] = []
-    @State private var writingNote: NoteEdit?
     @State private var redrawTick = 0
 
     var body: some View {
@@ -83,9 +82,6 @@ struct DrawOverlayView: View {
         }
         .onChange(of: reader.displayTick) { _, _ in redrawTick &+= 1 }
         .overlay(alignment: .topLeading) { bubbles }
-        .sheet(item: $writingNote) { target in
-            WriteNotesSheet(annotationID: target.annotationID, pageNumber: target.pageNumber)
-        }
     }
 
     // MARK: Rendering
@@ -182,7 +178,7 @@ struct DrawOverlayView: View {
            ann.pageNumber == reader.currentPage,
            let pt = bridge.screenPoint(page: ann.pageNumber, normalized: ann.anchor) {
             AnnotationBubbleView(annotation: ann) {
-                writingNote = NoteEdit(annotationID: ann.id, pageNumber: ann.pageNumber)
+                reader.openNotePanel(annotationID: ann.id, page: ann.pageNumber)
             }
             .position(x: pt.x + 62, y: pt.y - 28)
         }
@@ -272,12 +268,4 @@ private struct EraserTapForwarder: View {
                     }
             )
     }
-}
-
-// MARK: - Data carried by the write-notes sheet
-
-struct NoteEdit: Identifiable {
-    var id: String { annotationID }
-    let annotationID: String
-    let pageNumber: Int
 }

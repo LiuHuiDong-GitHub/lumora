@@ -72,35 +72,16 @@ struct WriteNotesSheet: View {
     }
 
     private var modePicker: some View {
-        HStack(spacing: 0) {
-            ForEach(NotesMode.allCases) { mode in
-                Button {
-                    withAnimation(.snappy(duration: 0.22)) { activeMode = mode }
-                    switch mode {
-                    case .text: source = .keyboard
-                    case .handwriting: source = .applePencil
-                    case .images: source = .photoUpload
-                    }
-                } label: {
-                    Text(l10n.t(mode.rawValue))
-                        .font(.system(size: 13, weight: activeMode == mode ? .semibold : .regular))
-                        .foregroundStyle(activeMode == mode ? Color.primary : Color.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background {
-                            if activeMode == mode {
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(Color.white.opacity(0.9))
-                                    .shadow(color: .black.opacity(0.10), radius: 3, y: 1)
-                            }
-                        }
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(3)
-        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.primary.opacity(0.06)))
+        CapsuleHoverPicker(items: NotesMode.allCases,
+                           selection: Binding(get: { activeMode },
+                                              set: { mode in
+                                                  withAnimation(.snappy(duration: 0.2)) { activeMode = mode }
+                                                  switch mode {
+                                                  case .text: source = .keyboard
+                                                  case .handwriting: source = .applePencil
+                                                  case .images: source = .photoUpload
+                                                  }
+                                              })) { l10n.t($0.rawValue) }
     }
 
     private var textEditor: some View {

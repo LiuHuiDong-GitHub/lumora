@@ -390,6 +390,10 @@ public struct LumoraNotesFile: Codable {
     /// Q&A, quiz generation and section knowledge. Optional for backward
     /// compatibility with older `.lumora` files (missing key → nil).
     public var chunks: [PDFChunk]?
+    /// Size + position of the floating note panel, remembered per document so
+    /// the panel reopens exactly as the user left it. Optional for backward
+    /// compatibility with older `.lumora` files.
+    public var notePanelFrame: NotePanelFrame?
     public var createdAt: String
     public var updatedAt: String
 
@@ -398,6 +402,7 @@ public struct LumoraNotesFile: Codable {
                 isScanned: Bool, outline: [OutlineItem], ocrTextByPage: [String: String],
                 annotations: [Annotation], notes: [Note], bookmarks: [Bookmark],
                 aiConversations: [AIConversation], chunks: [PDFChunk]? = nil,
+                notePanelFrame: NotePanelFrame? = nil,
                 createdAt: String, updatedAt: String) {
         self.schemaVersion = schemaVersion; self.appVersion = appVersion
         self.pdfFileName = pdfFileName; self.pdfFilePath = pdfFilePath
@@ -406,6 +411,7 @@ public struct LumoraNotesFile: Codable {
         self.annotations = annotations; self.notes = notes
         self.bookmarks = bookmarks; self.aiConversations = aiConversations
         self.chunks = chunks
+        self.notePanelFrame = notePanelFrame
         self.createdAt = createdAt; self.updatedAt = updatedAt
     }
 }
