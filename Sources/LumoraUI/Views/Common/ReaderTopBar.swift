@@ -44,10 +44,8 @@ public struct ReaderTopBar: View {
         }
         .frame(height: 30)
         .frame(maxWidth: .infinity)
-        .background(.bar)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
-        }
+        // 超薄毛玻璃：轻盈的 macOS 风格（毛玻璃版式）。
+        .background { GlassLayerBackground(.toolbar) }
         .modifier(WindowDragModifier())
         // 双击顶栏 = 系统偏好里的「缩放 / 最小化 / 无」。Lumora 用的是自绘标题栏，
         // 所以这件事要自己做（普通 SwiftUI 窗口不会自动获得双击缩放）。

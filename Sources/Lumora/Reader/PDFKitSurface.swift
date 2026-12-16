@@ -68,7 +68,7 @@ struct PDFKitSurface: NSViewRepresentable {
         // We manage the scale explicitly so a freshly opened PDF always starts
         // at 100% instead of PDFKit's fit-to-width auto-scale.
         pdfView.autoScales = false
-        pdfView.backgroundColor = nsColor(for: reader.theme)
+        pdfView.backgroundColor = surfaceColor(for: reader.theme, size: pdfView.bounds.size)
         if let doc = reader.displayDocument ?? reader.pdfService?.document {
             pdfView.document = doc
             context.coordinator.lastSetDocument = doc
@@ -112,7 +112,7 @@ struct PDFKitSurface: NSViewRepresentable {
             // (150%). The scale notification keeps `reader.zoomScale` in sync.
             pdfView.scaleFactor = CGFloat(ReaderState.defaultZoomScale)
         }
-        pdfView.backgroundColor = nsColor(for: reader.theme)
+        pdfView.backgroundColor = surfaceColor(for: reader.theme, size: pdfView.bounds.size)
         context.coordinator.observeScroll(of: pdfView)
 
         // Merge / restore page gaps when the user double-clicks a gap. PDFKit
@@ -231,9 +231,12 @@ struct PDFKitSurface: NSViewRepresentable {
 
 // MARK: Theme → AppKit colour
 
-private func nsColor(for theme: BackgroundTheme) -> NSColor {
+private func surfaceColor(for theme: BackgroundTheme, size: CGSize) -> NSColor {
     switch theme {
-    case .glass:   return .clear            // let the translucent material show
+    case .glass:
+        // 图案色按整窗尺寸生成，窗口缩放时不会出现平铺接缝。
+        let canvas = CGSize(width: max(size.width, 1800), height: max(size.height, 1400))
+        return Lumora.pdfBackgroundColor(size: canvas)   // 浅灰蓝渐变（页面保持纯白）
     case .white:   return .white
     case .chrome:  return NSColor(srgbRed: 40/255, green: 40/255, blue: 40/255, alpha: 1)  // 暗灰 #282828
     }

@@ -19,7 +19,8 @@ public struct SidebarView: View {
         }
         .frame(width: Lumora.Metric.sidebarWidth)
         .frame(maxHeight: .infinity)
-        .background(.thinMaterial)
+        // 半透明毛玻璃 + 右缘细线 + 轻投影 → 悬浮玻璃感（毛玻璃版式）。
+        .background { GlassLayerBackground(.sidebar) }
     }
 
     // MARK: Header

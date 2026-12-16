@@ -49,6 +49,7 @@ struct ReaderView: View {
                 .animation(.snappy(duration: 0.22), value: reader.sidebarVisible)
             }
             .frame(minWidth: 900, minHeight: 640)
+            .background(rootBackdrop.ignoresSafeArea())
             .ignoresSafeArea(.container, edges: .top)
             .overlay(dropHighlight)
             .overlay(alignment: .topLeading) { sidebarRevealHint(geo: geo) }
@@ -129,16 +130,25 @@ struct ReaderView: View {
         }
     }
 
-    // MARK: Background (glass = real translucent material)
+    // MARK: Background (glass = frosted-glass layout)
 
-    @ViewBuilder private var canvasBackground: some View {
+    /// 毛玻璃版式的最底层：浅灰蓝渐变铺满整窗，侧栏与顶栏的毛玻璃层才有
+    /// 颜色和明暗可以“糊”。其他主题仍是纯色画布。
+    @ViewBuilder private var rootBackdrop: some View {
         if reader.theme == .glass {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .ignoresSafeArea()
+            Lumora.GlassCanvas.backdrop
         } else {
             Lumora.canvas(reader.theme)
-                .ignoresSafeArea()
+        }
+    }
+
+    /// 阅读区自身的底色：毛玻璃主题交给 PDFView 的渐变图案（页面纯白、
+    /// 页面周围浅灰蓝），其他主题用实色。
+    @ViewBuilder private var canvasBackground: some View {
+        if reader.theme == .glass {
+            Color.clear
+        } else {
+            Lumora.canvas(reader.theme).ignoresSafeArea()
         }
     }
 
