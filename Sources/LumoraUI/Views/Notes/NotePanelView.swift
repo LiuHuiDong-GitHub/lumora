@@ -41,6 +41,8 @@ public struct NotePanelView: View {
     @State private var saveTask: Task<Void, Never>?
     @State private var selectedImageIndex = 0
     @State private var selectedImageItems: [PhotosPickerItem] = []
+    /// 当天首次进入面板时显示一次「自动保存 / Esc 退出」占位提示。
+    @State private var showFirstVisitHint = false
 
     private var target: NotePanelTarget? { reader.notePanel }
 
@@ -81,6 +83,8 @@ public struct NotePanelView: View {
                     .onAppear {
                         restoreFrame()
                         loadNote()
+                        showFirstVisitHint = NotePanelHint.shouldShow()
+                        if showFirstVisitHint { NotePanelHint.markShown() }
                     }
             }
         }
@@ -89,12 +93,13 @@ public struct NotePanelView: View {
     // MARK: Content
 
     @ViewBuilder private func panelBody(_ target: NotePanelTarget) -> some View {
-        VStack(spacing: 0) {
-            header
-            CapsuleHoverPicker(items: Mode.allCases, selection: $mode) { mode in
+        // 标题行（write notes · 第 N 页）整行移除：面板只有「分段选择器 + 内容」，
+        // 内容的左右与底部与面板内边对齐，没有多余的行或提示条占位。
+        VStack(spacing: 10) {
+            // 悬停即切换：鼠标停在哪一项，内容层立刻切到那一项。
+            CapsuleHoverPicker(items: Mode.allCases, selection: $mode, hoverDelay: 0) { mode in
                 l10n.t(mode.rawValue)
             }
-            .padding(.horizontal, 12).padding(.top, 10)
 
             Group {
                 switch mode {
@@ -104,46 +109,38 @@ public struct NotePanelView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(.top, 10)
             .overlay {
-                if !hasContent && mode == .text {
-                    Text(l10n.t("笔记面板空提示"))
+                // 当天首次进入时的轻提示（只出现一次，之后不再打扰）。
+                if showFirstVisitHint && !hasContent && mode == .text {
+                    Text(l10n.t(NotePanelHint.placeholder))
                         .font(.system(size: 12)).foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 24)
                         .allowsHitTesting(false)
                 }
             }
-
-            autoSaveChip
         }
-        .padding(20)
+        .padding(14)
         .background(panelBackground.allowsHitTesting(false))
         .overlay(panelBorder.allowsHitTesting(false))
-        .overlay(alignment: .top) { dragGrabber }
+        .overlay(alignment: .top) { dragHandle }
         // 移动 + 四角拉伸：一个交互函数入口，边框永不越出窗口。
         .notePanelInteraction(frame: $frame, bounds: bounds, onCommit: persistFrame)
     }
 
-    /// Grabber hint at the top edge: the whole header + gutters are draggable.
-    private var dragGrabber: some View {
-        Capsule()
-            .fill(Color.primary.opacity(0.16))
-            .frame(width: 38, height: 4)
-            .padding(.top, 7)
-            .allowsHitTesting(false)
-    }
-
-    private var header: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "square.and.pencil").foregroundStyle(.green)
-            Text("write notes").font(.system(size: 19, weight: .semibold))
-            Spacer()
-            Text(target.map { l10n.t("第") + " \($0.pageNumber) " + l10n.t("页") } ?? "")
-                .font(.system(size: 13)).foregroundStyle(.secondary)
+    /// 顶边拖拽把手：overlay 不占布局高度，只借用顶部留白那条 14pt 作为拖动区，
+    /// 因此既能拖面板，又不会多出一整行标题。
+    private var dragHandle: some View {
+        ZStack {
+            Capsule()
+                .fill(Color.primary.opacity(0.16))
+                .frame(width: 38, height: 4)
         }
-        .padding(.bottom, 2).padding(.top, 2)
+        .frame(maxWidth: .infinity)
+        .frame(height: 14)
+        .contentShape(Rectangle())
         .notePanelMoveHandle(frame: $frame, bounds: bounds, onCommit: persistFrame)
+        .help(l10n.t("拖动移动面板"))
     }
 
     private var textEditor: some View {
@@ -266,27 +263,6 @@ public struct NotePanelView: View {
     private var panelBorder: some View {
         RoundedRectangle(cornerRadius: 18, style: .continuous)
             .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
-    }
-
-    /// Bottom-right whisper that content saves itself + how to close.
-    private var autoSaveChip: some View {
-        VStack {
-            Spacer()
-            HStack {
-                Spacer()
-                Image(systemName: "checkmark.circle")
-                    .font(.system(size: 10))
-                Text(l10n.t("笔记与面板位置自动保存"))
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
-                Text("·").foregroundStyle(.tertiary)
-                Text(l10n.t("Esc 键退出"))
-                    .font(.system(size: 10)).foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 8).padding(.vertical, 4)
-            .background(.ultraThinMaterial, in: Capsule())
-            .offset(x: -8, y: -8)
-            .allowsHitTesting(false)
-        }
     }
 
     // MARK: Persistence

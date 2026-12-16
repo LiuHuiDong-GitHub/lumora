@@ -35,7 +35,11 @@ public extension View {
 enum NotePanelGestures {
     static func move(frame: Binding<NotePanelFrame>, bounds: CGSize,
                      onCommit: @escaping (NotePanelFrame) -> Void) -> some Gesture {
-        DragGesture(minimumDistance: 1)
+        // `.global` is essential: the panel's own position changes while the
+        // drag runs, so a `.local` translation would keep snapping back to the
+        // origin (the panel would feel glued in place). Global space keeps the
+        // pointer delta independent of the panel moving under it.
+        DragGesture(minimumDistance: 1, coordinateSpace: .global)
             .onChanged { value in
                 let base = DragSession.shared.origin ?? frame.wrappedValue
                 if DragSession.shared.origin == nil { DragSession.shared.origin = base }

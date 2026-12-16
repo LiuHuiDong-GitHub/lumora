@@ -66,8 +66,13 @@ public struct CapsuleHoverPicker<Item: Hashable>: View {
             .onHover { inside in
                 guard inside else { return }
                 withAnimation(spring) { hovered = item }
-                // 悬浮滑过即切换，不用点击；轻微延迟避免快速掠过时抽搐。
+                // 悬浮滑过即切换，不用点击。`hoverDelay == 0` 时同步切换，
+                // 内容层与胶囊完全跟随鼠标（笔记面板用的就是这个模式）。
                 hoverTask?.cancel()
+                guard hoverDelay > 0 else {
+                    if selection != item { selection = item }
+                    return
+                }
                 hoverTask = Task { @MainActor in
                     try? await Task.sleep(nanoseconds: UInt64(hoverDelay * 1_000_000_000))
                     guard !Task.isCancelled, hovered == item else { return }

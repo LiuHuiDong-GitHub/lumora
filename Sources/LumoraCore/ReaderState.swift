@@ -705,6 +705,38 @@ public final class ReaderState {
         updateOutlineMarkers()
     }
 
+    // MARK: - Deleting notes (right-edge marker ✕)
+
+    /// Delete one note by id. If the floating panel is editing it, the panel
+    /// closes first so it can't re-save the note it just lost.
+    public func deleteNote(_ id: String) {
+        guard let note = notes.first(where: { $0.id == id }) else { return }
+        if let t = notePanel,
+           noteDraft(for: t)?.id == note.id {
+            closeNotePanel()
+        }
+        notes.removeAll { $0.id == id }
+        isDirty = true
+        updateOutlineMarkers()
+    }
+
+    /// Delete every note on a page — the right-edge marker's ✕ removes the
+    /// whole preview bubble. Returns how many notes were removed.
+    @discardableResult
+    public func deleteNotes(onPage page: Int) -> Int {
+        let doomed = notes.filter { $0.pageNumber == page }
+        guard !doomed.isEmpty else { return 0 }
+        if let t = notePanel, t.pageNumber == page,
+           let editing = noteDraft(for: t), doomed.contains(where: { $0.id == editing.id }) {
+            closeNotePanel()
+        }
+        let ids = Set(doomed.map(\.id))
+        notes.removeAll { ids.contains($0.id) }
+        isDirty = true
+        updateOutlineMarkers()
+        return ids.count
+    }
+
     public func annotations(onPage page: Int) -> [Annotation] {
         annotations.filter { $0.pageNumber == page }
     }
