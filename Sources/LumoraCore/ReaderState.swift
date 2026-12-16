@@ -559,6 +559,11 @@ public final class ReaderState {
     public var notePanelPhase: NotePanelPhase = .hidden
     /// 面板当前页签；跨打开记忆，用户下次回来还在同一页。
     public var notePanelMode: NotePanelMode = .text
+    /// 连续互通（iPhone / iPad 速绘、拍照、扫描）刚送来的图像，
+    /// 手稿画布取走后清空；面板没开时会自动打开到手稿页。
+    public var pendingInkBackdrop: Data?
+    /// 最近一次收到外部设备图像的时间（用于提示动画）。
+    public var lastInkDeliveryAt: Date?
 
     /// Open the floating panel for an ink annotation's note; creates a blank
     /// note on demand when the user actually adds content.
@@ -1084,6 +1089,24 @@ public final class ReaderState {
 
     public func clearTextSelection() {
         if textSelection != nil { textSelection = nil }
+    }
+
+    /// 收到 iPhone / iPad 通过连续互通送来的速绘（PNG/TIFF/JPEG 数据）。
+    /// 立刻切到手稿页并铺进画布，用户不需要再点任何东西。
+    public func receiveContinuitySketch(_ data: Data) {
+        pendingInkBackdrop = data
+        lastInkDeliveryAt = Date()
+        notePanelMode = .handwriting
+        if notePanel == nil {
+            openNotesPanel(page: currentPage)
+        }
+    }
+
+    /// 手稿画布已经消费掉这张底图（避免重复铺）。
+    public func consumePendingInkBackdrop() -> Data? {
+        let data = pendingInkBackdrop
+        pendingInkBackdrop = nil
+        return data
     }
 
     /// 「Ask GPT」：把那一段**文字**（不是截图）作为引用送进 AI 面板的输入框。

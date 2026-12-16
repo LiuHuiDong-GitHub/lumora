@@ -235,6 +235,14 @@ final class AppController: NSObject, NSApplicationDelegate {
         Task { @MainActor in ReaderState.shared.open(url: pdf) }
     }
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // 连续互通：在主菜单常驻「从 iPhone 或 iPad 添加」。macOS 会在显示菜单时
+        // 把它替换成附近 iPad / iPhone 的子菜单 —— 前提是响应链上真的有人实现
+        // `NSServicesMenuRequestor`，也就是下面那个 extension（AppController 常驻
+        // 响应链末端）。
+        PencilDeviceMenu.installInMainMenu()
+    }
+
     /// Flush any pending debounced auto-save before the app quits.
     func applicationWillTerminate(_ notification: Notification) {
         ReaderState.shared.flushAutosave()
@@ -274,5 +282,26 @@ final class AppController: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+}
+
+// MARK: - 连续互通（iPhone / iPad 速绘、拍照、扫描）
+
+extension AppController: NSServicesMenuRequestor {
+    /// 系统通过连续互通把图像交给我们（速绘 / 拍照 / 扫描文档）。
+    /// 直接铺进手稿并写回 `.lumora`，不需要用户再点任何东西。
+    // 选择器必须写成 `readSelectionFromPasteboard:ofType:` —— 这是连续互通
+    // 唯一认的动作名（Swift 默认生成的是 readSelectionFrom:ofType:，系统会忽略）。
+    @objc(readSelectionFromPasteboard:ofType:)
+    func readSelection(from pboard: NSPasteboard,
+                       ofType type: NSPasteboard.PasteboardType) -> Bool {
+        guard let data = pboard.data(forType: type) ?? pboard.data(forType: .tiff)
+                ?? pboard.data(forType: .png),
+              NSImage(data: data) != nil else { return false }
+        let png = PencilDeviceMenu.pngData(from: data)
+        Task { @MainActor in
+            ReaderState.shared.receiveContinuitySketch(png)
+        }
+        return true
     }
 }

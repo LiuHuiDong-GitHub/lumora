@@ -46,6 +46,8 @@ public struct NotePanelView: View {
     @State private var inkBackdrop: Data?
     /// 鼠标停在手稿区时才露出底部居中的「连接画笔设备」按钮。
     @State private var hoveringCanvas = false
+    /// 上一笔的平均压感（真机 iPad + Apple Pencil 才有）。
+    @State private var lastPressure: CGFloat = 0.5
 
     private var target: NotePanelTarget? { reader.notePanel }
 
@@ -88,6 +90,13 @@ public struct NotePanelView: View {
                         // current draft first, then load the new note.
                         flush()
                         loadNote()
+                    }
+                    // 连续互通（iPhone / iPad）刚送来速绘：面板已经开着也要立刻铺上。
+                    .onChange(of: reader.lastInkDeliveryAt) { _, _ in
+                        if let data = reader.consumePendingInkBackdrop() {
+                            inkBackdrop = data
+                            flush()
+                        }
                     }
                     .onAppear {
                         restoreFrame()
@@ -177,34 +186,21 @@ public struct NotePanelView: View {
                 }
                 .buttonStyle(.plain).font(.system(size: 11))
             }
-            GeometryReader { canvas in
-                Canvas { context, size in
-                    // 连续互通速绘铺在最下面，笔迹画在它之上。
-                    if let data = inkBackdrop, let image = platformImage(data) {
-                        context.draw(image, in: aspectFit(size: platformImageSize(data) ?? size,
-                                                         in: size))
-                    }
-                    for stroke in savedStrokes + [currentStroke] where stroke.count > 1 {
-                        var path = Path()
-                        path.move(to: CGPoint(x: stroke[0].x * size.width, y: stroke[0].y * size.height))
-                        for point in stroke.dropFirst() {
-                            path.addLine(to: CGPoint(x: point.x * size.width, y: point.y * size.height))
-                        }
-                        context.stroke(path, with: .color(.primary), lineWidth: 2)
-                    }
-                }
-                .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        currentStroke.append(CGPoint(x: value.location.x / max(canvas.size.width, 1),
-                                                     y: value.location.y / max(canvas.size.height, 1)))
-                    }
-                    .onEnded { _ in
-                        if currentStroke.count > 1 { savedStrokes.append(currentStroke) }
-                        currentStroke = []
-                        flush()
-                    })
-            }
+            // 真实笔迹层：鼠标 / 触控板 / Sidecar Apple Pencil（带压感）都能画，
+            // 速绘底图铺在笔迹下面，⌘V 可直接粘图。
+            InkCanvas(backdrop: inkBackdrop,
+                      strokes: savedStrokes.map { $0.map { CGPoint(x: $0.x, y: $0.y) } },
+                      lineWidth: 2,
+                      onCommit: { stroke, pressure in
+                          savedStrokes.append(stroke[0])
+                          lastPressure = pressure
+                          flush()
+                      },
+                      onImagePasted: { data in
+                          inkBackdrop = data
+                          flush()
+                      })
+            .contentShape(Rectangle())
             .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.09)))
@@ -224,14 +220,6 @@ public struct NotePanelView: View {
                 withAnimation(.easeInOut(duration: 0.16)) { hoveringCanvas = inside }
             }
         }
-    }
-
-    /// 等比缩放铺满画布（速绘底图不拉伸变形）。
-    private func aspectFit(size: CGSize, in canvas: CGSize) -> CGRect {
-        guard size.width > 0, size.height > 0 else { return CGRect(origin: .zero, size: canvas) }
-        let scale = min(canvas.width / size.width, canvas.height / size.height)
-        let w = size.width * scale, h = size.height * scale
-        return CGRect(x: (canvas.width - w) / 2, y: (canvas.height - h) / 2, width: w, height: h)
     }
 
     private var imageGallery: some View {
@@ -333,6 +321,11 @@ public struct NotePanelView: View {
             stroke.points.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
         }
         inkBackdrop = note.handwritingBackdropBase64.flatMap { Data(base64Encoded: $0) }
+        // 连续互通刚送来的图像优先铺上（面板可能就是因为这个才打开的）。
+        if let pending = reader.consumePendingInkBackdrop() {
+            inkBackdrop = pending
+            flush()
+        }
         selectedImageIndex = images.isEmpty ? 0 : images.count - 1
     }
 
