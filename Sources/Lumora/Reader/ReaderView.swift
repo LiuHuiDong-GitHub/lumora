@@ -180,7 +180,39 @@ struct ReaderView: View {
                 && reader.currentPage <= study.firstChapterPage {
                 studyBanner
             }
+
+            selectionQuickActions
             notePanelHost()
+        }
+    }
+
+    /// 选中文字后紧跟出现的小条：Ask GPT（引用文本问 GPT）与 write notes
+    /// （加一层浅色透明涂鸦并进入笔记）。
+    @ViewBuilder private var selectionQuickActions: some View {
+        if let selection = reader.textSelection, let anchor = selection.anchor,
+           reader.notePanel == nil, reader.aiPanelMode == .collapsed {
+            GeometryReader { area in
+                let barSize = CGSize(width: 232, height: 34)
+                let above = anchor.minY - barSize.height - 8
+                let y = above >= 8 ? above : min(anchor.maxY + 8, area.size.height - barSize.height - 8)
+                let x = min(max(anchor.midX, barSize.width / 2 + 8),
+                            area.size.width - barSize.width / 2 - 8)
+                SelectionQuickActionsBar(
+                    onAskGPT: {
+                        reader.quoteTextSelection(page: selection.page, text: selection.text)
+                        bridge.clearVisualSelection()
+                    },
+                    onWriteNotes: {
+                        reader.highlightTextSelection(page: selection.page,
+                                                      text: selection.text,
+                                                      rects: selection.normalizedRects)
+                        bridge.clearVisualSelection()
+                    }
+                )
+                .position(x: x, y: y + barSize.height / 2)
+            }
+            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            .zIndex(60)
         }
     }
 

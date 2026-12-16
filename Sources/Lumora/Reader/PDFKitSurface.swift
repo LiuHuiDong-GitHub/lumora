@@ -90,6 +90,11 @@ struct PDFKitSurface: NSViewRepresentable {
             context.coordinator,
             selector: #selector(Coordinator.didChangeScale),
             name: .PDFViewScaleChanged, object: pdfView)
+        // Text selection → the ChatGPT-style quick action bar.
+        NotificationCenter.default.addObserver(
+            context.coordinator,
+            selector: #selector(Coordinator.selectionChanged),
+            name: .PDFViewSelectionChanged, object: pdfView)
         context.coordinator.observeScroll(of: pdfView)
         return pdfView
     }
@@ -139,7 +144,7 @@ struct PDFKitSurface: NSViewRepresentable {
         }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(reader: reader) }
+    func makeCoordinator() -> Coordinator { Coordinator(reader: reader, bridge: bridge) }
 
     /// Gaps between pages: 8pt above + 8pt below when visible, zero when the
     /// user collapsed them. Shadows are dropped too so the document reads as a
@@ -155,6 +160,7 @@ struct PDFKitSurface: NSViewRepresentable {
 
     @MainActor final class Coordinator: NSObject {
         let reader: ReaderState
+        let bridge: PDFSurfaceBridge
         weak var pdfView: ZoomScrollPDFView?
         /// Last document object we assigned to `pdfView.document`; prevents
         // repeated re-assignment (which triggers accessibility/page-change
@@ -164,7 +170,10 @@ struct PDFKitSurface: NSViewRepresentable {
         /// Last applied page-gap state (false = gaps visible).
         var lastGapCollapsed: Bool?
         private var observingScroll = false
-        init(reader: ReaderState) { self.reader = reader }
+        init(reader: ReaderState, bridge: PDFSurfaceBridge) {
+            self.reader = reader
+            self.bridge = bridge
+        }
 
         /// The clip view may not exist until a document is laid out, so we
         /// (re)attach the bounds-change observer whenever it becomes available.
@@ -193,6 +202,25 @@ struct PDFKitSurface: NSViewRepresentable {
 
         @objc func didScroll() {
             reader.bumpDisplay()
+        }
+
+        /// Publish the current text selection (page + text + rects) so the quick
+        /// action bar can anchor itself right above the selected words.
+        @objc func selectionChanged() {
+            guard let pdfView else { return }
+            guard let selection = pdfView.currentSelection,
+                  let page = selection.pages.first,
+                  let text = selection.string,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let doc = pdfView.document,
+                  let pageNumber = reader.pdfPage(forDisplayIndex: doc.index(for: page)) else {
+                reader.clearTextSelection()
+                return
+            }
+            let rects = bridge.normalizedLineRects(of: selection, on: page)
+            let anchor = bridge.overlayRect(selection.bounds(for: page), on: page)
+            reader.setTextSelection(TextSelection(page: pageNumber, text: text,
+                                                  anchor: anchor, normalizedRects: rects))
         }
 
         deinit {

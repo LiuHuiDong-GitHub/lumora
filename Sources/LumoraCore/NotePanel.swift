@@ -122,6 +122,21 @@ public struct NotePanelFrame: Codable, Equatable {
     }
 }
 
+/// 笔记面板的三个页签（文字 / 手稿 / 稿图）。用户在哪个页签写过东西，
+/// 下次打开面板就回到那个页签。
+public enum NotePanelMode: String, CaseIterable, Identifiable, Codable {
+    case text, handwriting, images
+    public var id: String { rawValue }
+    /// Chinese source string (translated through `L10n.t` at the call site).
+    public var title: String {
+        switch self {
+        case .text: return "文字"
+        case .handwriting: return "手稿"
+        case .images: return "稿图"
+        }
+    }
+}
+
 /// The four corners that can be dragged to resize the panel.
 public enum NotePanelCorner: String, CaseIterable {
     case topLeading, topTrailing, bottomLeading, bottomTrailing

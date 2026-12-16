@@ -30,6 +30,32 @@ final class PDFSurfaceBridge {
 
     func overlaySize() -> CGSize { pdfView?.bounds.size ?? .zero }
 
+    /// Overlay (SwiftUI) rect for a rect expressed in the given page's own space.
+    func overlayRect(_ pageSpaceRect: CGRect, on page: PDFPage) -> CGRect? {
+        guard let pdfView else { return nil }
+        let nsRect = pdfView.convert(pageSpaceRect, from: page)
+        return toOverlay(nsRect, in: pdfView)
+    }
+
+    /// Normalized line rects for a PDF selection (page space → 0…1).
+    func normalizedLineRects(of selection: PDFSelection, on page: PDFPage) -> [NormalizedRect] {
+        let b = page.bounds(for: .mediaBox)
+        let lines = selection.selectionsByLine()
+        let rects = lines.map { $0.bounds(for: page) }.filter { !$0.isEmpty }
+        let all = rects.isEmpty ? [selection.bounds(for: page)] : rects
+        return all.filter { !$0.isEmpty }.map { r in
+            NormalizedRect(x: Double((r.minX - b.minX) / max(b.width, 1)),
+                           y: Double((r.minY - b.minY) / max(b.height, 1)),
+                           width: Double(r.width / max(b.width, 1)),
+                           height: Double(r.height / max(b.height, 1)))
+        }
+    }
+
+    /// Drop the PDFView's own selection highlight (after a quick action fires).
+    func clearVisualSelection() {
+        pdfView?.clearSelection()
+    }
+
     /// Runs `changes` (e.g. a display-document rebuild) while keeping the user's
     /// scroll position: the offset relative to the current page's top is
     /// restored afterwards, so trimming the virtual page doesn't jump the view.

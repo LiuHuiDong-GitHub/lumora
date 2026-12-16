@@ -17,22 +17,21 @@ public struct NotePanelView: View {
     let genieTarget: CGPoint?
     /// Called once the minimise animation ends; the host then closes the panel.
     let onClosed: () -> Void
+    /// Render-test hook: pretend the pointer rests on the handwriting canvas so
+    /// the device button's appearance can be asserted without real hover events.
+    let pretendHoveringCanvas: Bool
 
-    public init(bounds: CGSize, genieTarget: CGPoint?, onClosed: @escaping () -> Void) {
+    public init(bounds: CGSize, genieTarget: CGPoint?, onClosed: @escaping () -> Void,
+                pretendHoveringCanvas: Bool = false) {
         self.bounds = bounds
         self.genieTarget = genieTarget
         self.onClosed = onClosed
-    }
-
-    private enum Mode: String, CaseIterable, Identifiable {
-        case text = "文字", handwriting = "手稿", images = "稿图"
-        var id: String { rawValue }
+        self.pretendHoveringCanvas = pretendHoveringCanvas
     }
 
     // MARK: Panel state
 
     @State private var frame: NotePanelFrame = .default
-    @State private var mode: Mode = .text
     @State private var text = ""
     @State private var source: NoteSource = .keyboard
     @State private var images: [Data] = []
@@ -43,8 +42,18 @@ public struct NotePanelView: View {
     @State private var selectedImageItems: [PhotosPickerItem] = []
     /// 当天首次进入面板时显示一次「自动保存 / Esc 退出」占位提示。
     @State private var showFirstVisitHint = false
+    /// 从 iPhone / iPad 连续互通速绘拿到的底图（铺在手稿最下面）。
+    @State private var inkBackdrop: Data?
+    /// 鼠标停在手稿区时才露出底部居中的「连接画笔设备」按钮。
+    @State private var hoveringCanvas = false
 
     private var target: NotePanelTarget? { reader.notePanel }
+
+    /// 页签存在 ReaderState 里，关掉再打开还停在同一页。
+    private var mode: Binding<NotePanelMode> {
+        Binding(get: { reader.notePanelMode },
+                set: { reader.notePanelMode = $0 })
+    }
 
     private var hasContent: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -97,12 +106,12 @@ public struct NotePanelView: View {
         // 内容的左右与底部与面板内边对齐，没有多余的行或提示条占位。
         VStack(spacing: 10) {
             // 悬停即切换：鼠标停在哪一项，内容层立刻切到那一项。
-            CapsuleHoverPicker(items: Mode.allCases, selection: $mode, hoverDelay: 0) { mode in
-                l10n.t(mode.rawValue)
+            CapsuleHoverPicker(items: NotePanelMode.allCases, selection: mode, hoverDelay: 0) { mode in
+                l10n.t(mode.title)
             }
 
             Group {
-                switch mode {
+                switch reader.notePanelMode {
                 case .text: textEditor
                 case .handwriting: handwritingCanvas
                 case .images: imageGallery
@@ -111,7 +120,7 @@ public struct NotePanelView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay {
                 // 当天首次进入时的轻提示（只出现一次，之后不再打扰）。
-                if showFirstVisitHint && !hasContent && mode == .text {
+                if showFirstVisitHint && !hasContent && reader.notePanelMode == .text {
                     Text(l10n.t(NotePanelHint.placeholder))
                         .font(.system(size: 12)).foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
@@ -160,11 +169,21 @@ public struct NotePanelView: View {
                 Text(l10n.t("画布提示"))
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                 Spacer()
-                Button(l10n.t("清空")) { savedStrokes = []; currentStroke = []; flush() }
-                    .buttonStyle(.plain).font(.system(size: 11))
+                Button(l10n.t("清空")) {
+                    savedStrokes = []
+                    currentStroke = []
+                    inkBackdrop = nil
+                    flush()
+                }
+                .buttonStyle(.plain).font(.system(size: 11))
             }
             GeometryReader { canvas in
                 Canvas { context, size in
+                    // 连续互通速绘铺在最下面，笔迹画在它之上。
+                    if let data = inkBackdrop, let image = platformImage(data) {
+                        context.draw(image, in: aspectFit(size: platformImageSize(data) ?? size,
+                                                         in: size))
+                    }
                     for stroke in savedStrokes + [currentStroke] where stroke.count > 1 {
                         var path = Path()
                         path.move(to: CGPoint(x: stroke[0].x * size.width, y: stroke[0].y * size.height))
@@ -189,7 +208,30 @@ public struct NotePanelView: View {
             .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.09)))
+            // 悬停手稿时，底部居中露出「连接画笔设备」（与 macOS 图片编辑器一致）。
+            .overlay(alignment: .bottom) {
+                if hoveringCanvas || pretendHoveringCanvas {
+                    PencilDeviceButton { data in
+                        // 速绘到手 → 铺进手稿并立刻保存到 .lumora。
+                        inkBackdrop = data
+                        flush()
+                    }
+                    .padding(.bottom, 10)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+            }
+            .onHover { inside in
+                withAnimation(.easeInOut(duration: 0.16)) { hoveringCanvas = inside }
+            }
         }
+    }
+
+    /// 等比缩放铺满画布（速绘底图不拉伸变形）。
+    private func aspectFit(size: CGSize, in canvas: CGSize) -> CGRect {
+        guard size.width > 0, size.height > 0 else { return CGRect(origin: .zero, size: canvas) }
+        let scale = min(canvas.width / size.width, canvas.height / size.height)
+        let w = size.width * scale, h = size.height * scale
+        return CGRect(x: (canvas.width - w) / 2, y: (canvas.height - h) / 2, width: w, height: h)
     }
 
     private var imageGallery: some View {
@@ -281,6 +323,7 @@ public struct NotePanelView: View {
         images = []
         savedStrokes = []
         currentStroke = []
+        inkBackdrop = nil
         selectedImageIndex = 0
         guard let note = reader.noteDraft(for: target) else { return }
         text = note.content
@@ -289,6 +332,7 @@ public struct NotePanelView: View {
         savedStrokes = note.handwritingStrokes.map { stroke in
             stroke.points.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
         }
+        inkBackdrop = note.handwritingBackdropBase64.flatMap { Data(base64Encoded: $0) }
         selectedImageIndex = images.isEmpty ? 0 : images.count - 1
     }
 
@@ -318,7 +362,8 @@ public struct NotePanelView: View {
                                content: text.isEmpty ? nil : text,
                                source: source,
                                imageBase64s: images.map { $0.base64EncodedString() },
-                               strokes: inkPoints.isEmpty ? nil : inkPoints)
+                               strokes: inkPoints.isEmpty ? nil : inkPoints,
+                               backdropBase64: inkBackdrop?.base64EncodedString())
     }
 
     private func persistFrame(_ f: NotePanelFrame) {
@@ -362,8 +407,14 @@ public struct NotePanelView: View {
 private func platformImage(_ data: Data) -> SwiftUI.Image? {
     NSImage(data: data).map { SwiftUI.Image(nsImage: $0) }
 }
+private func platformImageSize(_ data: Data) -> CGSize? {
+    NSImage(data: data)?.size
+}
 #else
 private func platformImage(_ data: Data) -> SwiftUI.Image? {
     UIImage(data: data).map { SwiftUI.Image(uiImage: $0) }
+}
+private func platformImageSize(_ data: Data) -> CGSize? {
+    UIImage(data: data)?.size
 }
 #endif

@@ -24,6 +24,10 @@ struct DrawOverlayView: View {
                     for page in bridge.visiblePages() {
                         guard let rect = bridge.pageRect(page) else { continue }
                         for ann in reader.annotations(onPage: page) {
+                            if ann.kind == .highlight {
+                                drawHighlight(context, ann, in: rect)
+                                continue
+                            }
                             if ann.kind == .text {
                                 // The box under edit is shown by the inline
                                 // editor instead, so it isn't drawn twice.
@@ -84,6 +88,9 @@ struct DrawOverlayView: View {
         .overlay(alignment: .topLeading) { bubbles }
     }
 
+    /// 选文涂鸦的浅色透明底（压在文字上也不影响阅读）。
+    private static let highlightColor = Color(red: 1.0, green: 0.86, blue: 0.20).opacity(0.22)
+
     // MARK: Rendering
 
     private func drawStroke(_ context: GraphicsContext, _ stroke: Stroke, in rect: CGRect) {
@@ -99,6 +106,19 @@ struct DrawOverlayView: View {
         }
         context.stroke(path, with: .color(Color(hex: stroke.colorHex)),
                        lineWidth: CGFloat(stroke.lineWidth))
+    }
+
+    /// 选文涂鸦：浅色透明高亮，压在文字上仍能看清原文。
+    private func drawHighlight(_ context: GraphicsContext, _ ann: Annotation, in rect: CGRect) {
+        for r in ann.highlightRects ?? [] {
+            let box = CGRect(x: rect.minX + CGFloat(r.x) * rect.width,
+                             y: rect.minY + CGFloat(r.y) * rect.height,
+                             width: CGFloat(r.width) * rect.width,
+                             height: CGFloat(r.height) * rect.height)
+            guard box.width > 0.5, box.height > 0.5 else { continue }
+            let path = Path(roundedRect: box.insetBy(dx: -0.5, dy: -0.5), cornerRadius: 2)
+            context.fill(path, with: .color(Self.highlightColor))
+        }
     }
 
     private func drawText(_ context: GraphicsContext, _ ann: Annotation, in rect: CGRect) {

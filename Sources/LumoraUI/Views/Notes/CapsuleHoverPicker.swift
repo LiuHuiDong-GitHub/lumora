@@ -25,6 +25,9 @@ public struct CapsuleHoverPicker<Item: Hashable>: View {
         self.title = title
     }
 
+    /// `hoverDelay == 0` ⇒ 内容层跟随鼠标同步切换（笔记面板就用这个模式）。
+    public static func switchesImmediately(hoverDelay: Double) -> Bool { hoverDelay <= 0 }
+
     public var body: some View {
         HStack(spacing: 0) {
             ForEach(items, id: \.self) { item in
@@ -69,7 +72,7 @@ public struct CapsuleHoverPicker<Item: Hashable>: View {
                 // 悬浮滑过即切换，不用点击。`hoverDelay == 0` 时同步切换，
                 // 内容层与胶囊完全跟随鼠标（笔记面板用的就是这个模式）。
                 hoverTask?.cancel()
-                guard hoverDelay > 0 else {
+                guard !Self.switchesImmediately(hoverDelay: hoverDelay) else {
                     if selection != item { selection = item }
                     return
                 }

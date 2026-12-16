@@ -104,7 +104,24 @@ public struct Stroke: Codable, Identifiable, Equatable {
     }
 }
 
-public enum AnnotationKind: String, Codable { case ink, text }
+public enum AnnotationKind: String, Codable {
+    case ink
+    case text
+    /// 选中文字后的「浅色透明涂鸦」——通常由选文快捷条（write notes）创建，
+    /// 用来把笔记挂到一段真实文本上。
+    case highlight
+}
+
+/// 页面归一化矩形（0…1），用于选中文字的高亮区域，跨缩放/滚动稳定。
+public struct NormalizedRect: Codable, Equatable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x; self.y = y; self.width = width; self.height = height
+    }
+}
 
 public struct Annotation: Codable, Identifiable, Equatable {
     public var id: String
@@ -118,13 +135,17 @@ public struct Annotation: Codable, Identifiable, Equatable {
     /// older `.lumora` files that predate the text tool).
     public var textColorHex: String?
     public var textSize: Double?
+    /// Highlight geometry (only for `.highlight`), page-normalized per text line.
+    public var highlightRects: [NormalizedRect]?
     public init(id: String = UUID().uuidString, pageNumber: Int, kind: AnnotationKind,
                 strokes: [Stroke], text: String? = nil, anchor: Point, createdAt: String,
-                textColorHex: String? = nil, textSize: Double? = nil) {
+                textColorHex: String? = nil, textSize: Double? = nil,
+                highlightRects: [NormalizedRect]? = nil) {
         self.id = id; self.pageNumber = pageNumber; self.kind = kind
         self.strokes = strokes; self.text = text; self.anchor = anchor
         self.createdAt = createdAt
         self.textColorHex = textColorHex; self.textSize = textSize
+        self.highlightRects = highlightRects
     }
 }
 
@@ -141,22 +162,28 @@ public struct Note: Codable, Identifiable, Equatable {
     public var imageDataBase64s: [String]
     /// Normalized handwriting strokes for the note canvas.
     public var handwritingStrokes: [Stroke]
+    /// 手稿底图：从 iPhone / iPad 通过连续互通「添加速绘」送来的图像，
+    /// 铺在手稿画布最下面，笔迹画在它之上。
+    public var handwritingBackdropBase64: String?
     public var createdAt: String
     public var updatedAt: String
 
     private enum CodingKeys: String, CodingKey {
         case id, pageNumber, annotationId, content, source, imageDataBase64
-        case imageDataBase64s, handwritingStrokes, createdAt, updatedAt
+        case imageDataBase64s, handwritingStrokes, handwritingBackdropBase64
+        case createdAt, updatedAt
     }
 
     public init(id: String = UUID().uuidString, pageNumber: Int, annotationId: String?,
                 content: String, source: NoteSource, imageDataBase64: String? = nil,
                 imageDataBase64s: [String] = [], handwritingStrokes: [Stroke] = [],
+                handwritingBackdropBase64: String? = nil,
                 createdAt: String, updatedAt: String) {
         self.id = id; self.pageNumber = pageNumber; self.annotationId = annotationId
         self.content = content; self.source = source; self.imageDataBase64 = imageDataBase64
         self.imageDataBase64s = imageDataBase64s
         self.handwritingStrokes = handwritingStrokes
+        self.handwritingBackdropBase64 = handwritingBackdropBase64
         self.createdAt = createdAt; self.updatedAt = updatedAt
     }
 
@@ -171,6 +198,7 @@ public struct Note: Codable, Identifiable, Equatable {
         imageDataBase64s = try c.decodeIfPresent([String].self, forKey: .imageDataBase64s)
             ?? imageDataBase64.map { [$0] } ?? []
         handwritingStrokes = try c.decodeIfPresent([Stroke].self, forKey: .handwritingStrokes) ?? []
+        handwritingBackdropBase64 = try c.decodeIfPresent(String.self, forKey: .handwritingBackdropBase64)
         createdAt = try c.decode(String.self, forKey: .createdAt)
         updatedAt = try c.decode(String.self, forKey: .updatedAt)
     }
@@ -228,6 +256,26 @@ public struct QuoteRef: Codable, Identifiable, Equatable {
 
 /// Live (non-persisted) quoted ink attachment shown in the AI composer. Supports
 /// several consecutive citations; the image is an in-memory preview only.
+/// 用户在 PDF 里选中的一段文字（选文快捷条的输入）。
+public struct TextSelection: Identifiable, Equatable {
+    public var id: String
+    public var page: Int
+    public var text: String
+    /// Selection rect in the reading-area coordinate space (for anchoring the bar).
+    public var anchor: CGRect?
+    /// Per-line page-normalized rects (used to paint the highlight annotation).
+    public var normalizedRects: [NormalizedRect]
+
+    public init(id: String = UUID().uuidString, page: Int, text: String,
+                anchor: CGRect?, normalizedRects: [NormalizedRect] = []) {
+        self.id = id
+        self.page = page
+        self.text = text
+        self.anchor = anchor
+        self.normalizedRects = normalizedRects
+    }
+}
+
 public struct QuotedInk: Identifiable, Equatable {
     public var id: String
     public var label: String

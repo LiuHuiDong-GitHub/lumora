@@ -557,6 +557,8 @@ public final class ReaderState {
     public var notePanelFrame: NotePanelFrame = .default
     /// Phase driving the minimise (genie) animation: hidden → open → minimizing.
     public var notePanelPhase: NotePanelPhase = .hidden
+    /// 面板当前页签；跨打开记忆，用户下次回来还在同一页。
+    public var notePanelMode: NotePanelMode = .text
 
     /// Open the floating panel for an ink annotation's note; creates a blank
     /// note on demand when the user actually adds content.
@@ -615,13 +617,15 @@ public final class ReaderState {
                                 content: String?,
                                 source: NoteSource?,
                                 imageBase64s: [String]?,
-                                strokes: [Stroke]?) -> Note? {
+                                strokes: [Stroke]?,
+                                backdropBase64: String? = nil) -> Note? {
         let t = (content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let images = imageBase64s ?? []
         let ink = strokes ?? []
+        let backdrop = backdropBase64 ?? noteDraft(for: target)?.handwritingBackdropBase64
         let existing = noteDraft(for: target)
 
-        guard !t.isEmpty || !images.isEmpty || !ink.isEmpty else {
+        guard !t.isEmpty || !images.isEmpty || !ink.isEmpty || !(backdrop ?? "").isEmpty else {
             if let existing {
                 notes.removeAll { $0.id == existing.id }
                 updateOutlineMarkers()
@@ -637,6 +641,7 @@ public final class ReaderState {
             notes[i].imageDataBase64s = images
             notes[i].imageDataBase64 = images.first
             notes[i].handwritingStrokes = ink
+            notes[i].handwritingBackdropBase64 = backdrop
             notes[i].updatedAt = now
         } else {
             let note = Note(pageNumber: target.pageNumber,
@@ -646,6 +651,7 @@ public final class ReaderState {
                             imageDataBase64: images.first,
                             imageDataBase64s: images,
                             handwritingStrokes: ink,
+                            handwritingBackdropBase64: backdrop,
                             createdAt: now, updatedAt: now)
             notes.append(note)
         }
@@ -1051,6 +1057,70 @@ public final class ReaderState {
             currentConversationID = conversations.max(by: { $0.updatedAt < $1.updatedAt })?.id
         }
         isDirty = true
+    }
+
+    // MARK: - Text selection quick actions (Ask GPT / write notes)
+
+    /// The PDF text the user currently has selected (nil = no selection).
+    public var textSelection: TextSelection?
+
+    /// PDFView reported a new selection (or none). Cheap: the bar just re-anchors.
+    public func setTextSelection(_ selection: TextSelection?) {
+        guard let selection else {
+            if textSelection != nil { textSelection = nil }
+            return
+        }
+        // Ignore empty / whitespace-only selections: no bar for nothing.
+        guard !selection.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            textSelection = nil
+            return
+        }
+        if textSelection?.page != selection.page
+            || textSelection?.text != selection.text
+            || textSelection?.anchor != selection.anchor {
+            textSelection = selection
+        }
+    }
+
+    public func clearTextSelection() {
+        if textSelection != nil { textSelection = nil }
+    }
+
+    /// 「Ask GPT」：把那一段**文字**（不是截图）作为引用送进 AI 面板的输入框。
+    public func quoteTextSelection(page: Int, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        textSelection = nil
+        let quote = QuotedInk(label: "选中文本 · 第 \(page) 页",
+                              text: trimmed, pageNumber: page, annotationId: nil, image: nil)
+        quotedInks.append(quote)
+        aiPanelMode = .input
+    }
+
+    /// 「write notes」：在选中的文字上铺一层浅色透明涂鸦（高亮），并把它作为
+    /// 笔记的锚点返回 annotation id，随后打开 write notes 让用户补内容。
+    @discardableResult
+    public func highlightTextSelection(page: Int, text: String?,
+                                       rects: [NormalizedRect]) -> String {
+        textSelection = nil
+        let anchor: Point
+        if let first = rects.first {
+            anchor = Point(x: first.x, y: first.y).clamped()
+        } else {
+            anchor = Point(x: 0.5, y: 0.5)
+        }
+        let ann = Annotation(pageNumber: page, kind: .highlight, strokes: [],
+                             text: text, anchor: anchor,
+                             createdAt: ISO8601DateFormatter().string(from: Date()),
+                             highlightRects: rects)
+        addAnnotation(ann)
+        openNotePanel(annotationID: ann.id, page: page)
+        return ann.id
+    }
+
+    /// Annotations of the given kind on a page (highlights for the quick bar).
+    public func annotations(onPage page: Int, kind: AnnotationKind) -> [Annotation] {
+        annotations.filter { $0.pageNumber == page && $0.kind == kind }
     }
 
     /// Append a quote from an ink annotation (supports several consecutively):
