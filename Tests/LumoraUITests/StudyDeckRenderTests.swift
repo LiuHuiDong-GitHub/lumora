@@ -92,8 +92,11 @@ final class StudyDeckRenderTests: XCTestCase {
     /// exactly what the reader shows.
     private func renderDeck(logical: CGSize = CGSize(width: 612, height: 1584),
                             saveAs name: String? = nil) throws -> Bitmap {
+        // The deck now hugs its content, so the sheet is rendered on a white page
+        // background — exactly like the injected virtual PDF page.
         let view = StudyDeckView(cardIDs: center.doc?.cards.map(\.id) ?? [])
             .frame(width: logical.width, height: logical.height)
+            .background(Color.white)
             .environment(state)
         let host = NSHostingView(rootView: view)
         let frame = CGRect(origin: .zero, size: logical)
@@ -177,8 +180,9 @@ final class StudyDeckRenderTests: XCTestCase {
         }
 
         // The button sits BELOW the last piece of question text and is centred.
+        // 忽略位图最底下几行（cacheDisplay 的边界像素会偏暗）。
         var lastTextRow = 0
-        for y in 0..<bm.h {
+        for y in 0..<(bm.h - 10) {
             var textPixels = 0
             for x in stride(from: 0, to: bm.w, by: 2)
             where bm.lum(x, y) < 140 && !bm.isAccentBlue(x, y) { textPixels += 1 }
@@ -199,6 +203,32 @@ final class StudyDeckRenderTests: XCTestCase {
 
         XCTAssertEqual(bm.accentBands().count, 1,
                        "整份 deck 只有一个主按钮（提交 / 生成报告）")
+    }
+
+    // MARK: 长页以「最后一行字」为底（不留空白段）
+
+    func testDeckReportsItsOwnContentHeight() throws {
+        let questions = center.doc?.questionCards ?? []
+        center.updateAnswer(cardID: questions[0].id) { $0.selectedIndex = 0 }
+
+        final class Box { var height: CGFloat = 0 }
+        let box = Box()
+        let view = StudyDeckView(cardIDs: center.doc?.cards.map(\.id) ?? []) { h in
+            box.height = max(box.height, h)
+        }
+        .frame(width: 612, height: 2200)     // 给足高度，deck 自己只占内容那么多
+        .background(Color.white)
+        .environment(state)
+
+        let host = NSHostingView(rootView: view)
+        host.frame = CGRect(x: 0, y: 0, width: 612, height: 2200)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        host.layoutSubtreeIfNeeded()
+
+        XCTAssertGreaterThan(box.height, 300, "deck 应上报自己的内容高度（不能为 0）")
+        XCTAssertLessThan(box.height, 1500,
+                          "两题 + 前置的 deck 高度应紧凑（实测 \(box.height)），不应撑满整张长页")
     }
 
     // MARK: 全部作答后按钮变成「生成诊断报告」，位置不变

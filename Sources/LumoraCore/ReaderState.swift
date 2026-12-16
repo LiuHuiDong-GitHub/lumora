@@ -228,6 +228,7 @@ public final class ReaderState {
         isDirty = false
         displayDocument = nil
         virtualPages = []
+        virtualPageContentHeight = 0
         onVirtualPage = false
         StudyGuideCenter.shared.documentClosed()
     }
@@ -426,15 +427,20 @@ public final class ReaderState {
         let size = original.page(at: contentPage)?.bounds(for: .mediaBox).size
             ?? original.page(at: 0)?.bounds(for: .mediaBox).size
             ?? CGSize(width: 612, height: 792)
-        // One tall page = the height of every screen stacked together.
-        // One tall page = everything stacked. The density rule (3 questions per
-        // screen) is the floor; a per-card height estimate adds slack so a deck
-        // with long prompts / many choices can never be clipped.
-        let screenCount = ReaderState.deckScreenCount(cards: cards,
-                                                      screens: screens.count,
-                                                      pageSize: size)
-        let deckSize = CGSize(width: size.width,
-                              height: size.height * CGFloat(screenCount))
+        // The deck is ONE page. Once the deck view has measured its own content
+        // (last line of text + bottom margin) the page ends exactly there — no
+        // blank tail. Before that first measurement we fall back to an estimate
+        // (3 questions per screen, plus slack) so nothing is ever clipped.
+        let deckHeight: CGFloat
+        if virtualPageContentHeight > 0 {
+            deckHeight = max(virtualPageContentHeight, size.height * 0.5)
+        } else {
+            let screenCount = ReaderState.deckScreenCount(cards: cards,
+                                                          screens: screens.count,
+                                                          pageSize: size)
+            deckHeight = size.height * CGFloat(screenCount)
+        }
+        let deckSize = CGSize(width: size.width, height: deckHeight)
         virtualPageSize = deckSize
 
         let aug = PDFDocument()
@@ -451,6 +457,21 @@ public final class ReaderState {
         virtualInsertIndex = insertAt
         virtualPages = [allCardIDs]
         displayDocument = aug
+    }
+
+    /// Height the deck view measured for its own content (0 = not measured yet).
+    /// Set by the reader after layout; `rebuildDisplayDocument()` then trims the
+    /// injected page so the last line of text is the page's bottom edge.
+    public var virtualPageContentHeight: CGFloat = 0
+
+    /// Apply a freshly measured deck height; rebuilds only on a real change so
+    /// measuring → rebuilding → measuring can't loop forever.
+    public func updateVirtualPageContentHeight(_ height: CGFloat) {
+        let rounded = (height * 2).rounded() / 2
+        guard rounded > 0, abs(rounded - virtualPageContentHeight) > 6 else { return }
+        virtualPageContentHeight = rounded
+        rebuildDisplayDocument()
+        bumpDisplay()
     }
 
     /// How many book-sized screens the deck's single long page should cover.

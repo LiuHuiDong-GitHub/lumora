@@ -30,6 +30,38 @@ final class PDFSurfaceBridge {
 
     func overlaySize() -> CGSize { pdfView?.bounds.size ?? .zero }
 
+    /// Runs `changes` (e.g. a display-document rebuild) while keeping the user's
+    /// scroll position: the offset relative to the current page's top is
+    /// restored afterwards, so trimming the virtual page doesn't jump the view.
+    func preservingScroll(_ changes: () -> Void) {
+        guard let pdfView, let doc = pdfView.document,
+              let page = pdfView.currentPage,
+              let clip = pdfView.documentView?.enclosingScrollView?.contentView else {
+            changes()
+            return
+        }
+        let displayIndex = doc.index(for: page)
+        let pageTopBefore = pdfView.convert(cgPointOnPageTop(page), from: page).y
+        let relativeY = clip.bounds.origin.y - pageTopBefore
+        let originX = clip.bounds.origin.x
+
+        changes()
+        pdfView.layoutDocumentView()
+
+        guard let newDoc = pdfView.document,
+              displayIndex < newDoc.pageCount,
+              let newPage = newDoc.page(at: displayIndex) else { return }
+        let pageTopAfter = pdfView.convert(cgPointOnPageTop(newPage), from: newPage).y
+        clip.scroll(to: NSPoint(x: originX, y: pageTopAfter + relativeY))
+        pdfView.enclosingScrollView?.reflectScrolledClipView(clip)
+        pdfView.layoutDocumentView()
+    }
+
+    private func cgPointOnPageTop(_ page: PDFPage) -> CGPoint {
+        let b = page.bounds(for: .mediaBox)
+        return CGPoint(x: b.minX, y: b.maxY)
+    }
+
     /// Hit-test a point in overlay coordinates → page + normalized point.
     func pageHit(at point: CGPoint) -> (page: Int, normalized: Point)? {
         guard let pdfView, let doc = pdfView.document else { return nil }

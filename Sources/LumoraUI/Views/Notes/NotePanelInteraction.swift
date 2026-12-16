@@ -89,57 +89,58 @@ private struct NotePanelInteraction: ViewModifier {
     @Binding var frame: NotePanelFrame
     let bounds: CGSize
     let onCommit: (NotePanelFrame) -> Void
+    @ObservedObject private var l10n = L10n.shared
     @State private var hoveringCorner: NotePanelCorner?
     @State private var hoveringBody = false
 
     func body(content: Content) -> some View {
-        ZStack(alignment: .topLeading) {
-            // Drag surface: sits *below* the panel's content, so dragging any
-            // non-content chrome (padding, gaps, empty canvas margin) moves the
-            // panel while text / buttons / galleries keep their own gestures.
-            Rectangle()
-                .fill(.clear)
-                .contentShape(Rectangle())
-                .gesture(NotePanelGestures.move(frame: $frame, bounds: bounds, onCommit: onCommit))
-                .onHover { inside in
-                    hoveringBody = inside
-                    cursor(inside ? .openHand : .arrow)
-                }
-
-            content
-
-            cornerHandles
-        }
+        // 拖拽底面在内容之下（底部留白 / 圆角边都能拖），四个角把手用 overlay
+        // 对齐到四个角，不依赖手算坐标 —— 四个角都能拉伸。
+        content
+            .background(dragSurface)
+            .overlay(alignment: .topLeading) { cornerHandle(.topLeading) }
+            .overlay(alignment: .topTrailing) { cornerHandle(.topTrailing) }
+            .overlay(alignment: .bottomLeading) { cornerHandle(.bottomLeading) }
+            .overlay(alignment: .bottomTrailing) { cornerHandle(.bottomTrailing) }
     }
 
-    private var cornerHandles: some View {
-        ZStack(alignment: .topLeading) {
-            ForEach(NotePanelCorner.allCases, id: \.self) { corner in
-                cornerHandle(corner)
+    /// Whole-panel drag surface, sitting *below* the content so dragging any
+    /// non-content chrome (padding, gaps, empty canvas margin) moves the panel
+    /// while text / buttons / galleries keep their own gestures.
+    private var dragSurface: some View {
+        Rectangle()
+            .fill(.clear)
+            .contentShape(Rectangle())
+            .gesture(NotePanelGestures.move(frame: $frame, bounds: bounds, onCommit: onCommit))
+            .onHover { inside in
+                hoveringBody = inside
+                cursor(inside ? .openHand : .arrow)
             }
-        }
     }
 
     private func cornerHandle(_ corner: NotePanelCorner) -> some View {
-        let s: CGFloat = 18
-        return Color.clear
-            .frame(width: s, height: s)
-            .contentShape(Rectangle())
-            .overlay {
-                Circle()
-                    .fill(hoveringCorner == corner ? Color.accentColor : Color.primary.opacity(0.18))
-                    .frame(width: hoveringCorner == corner ? 8 : 5,
-                           height: hoveringCorner == corner ? 8 : 5)
-                    .animation(.easeOut(duration: 0.12), value: hoveringCorner)
-            }
-            .position(x: corner.isLeading ? s / 2 : CGFloat(frame.width) - s / 2,
-                      y: corner.isTop ? s / 2 : CGFloat(frame.height) - s / 2)
-            .gesture(NotePanelGestures.resize(corner: corner, frame: $frame,
-                                              bounds: bounds, onCommit: onCommit))
-            .onHover { inside in
-                hoveringCorner = inside ? corner : (hoveringCorner == corner ? nil : hoveringCorner)
-                cursor(inside ? .crosshair : .arrow)
-            }
+        let s: CGFloat = 24
+        return ZStack {
+            // Gesture + hit shape live on the whole handle; the dot must not
+            // swallow the drag (a hit on a child with no gesture would never
+            // reach the gesture attached below it).
+            Color.clear
+            Circle()
+                .fill(hoveringCorner == corner ? Color.accentColor : Color.primary.opacity(0.18))
+                .frame(width: hoveringCorner == corner ? 8 : 5,
+                       height: hoveringCorner == corner ? 8 : 5)
+                .animation(.easeOut(duration: 0.12), value: hoveringCorner)
+                .allowsHitTesting(false)
+        }
+        .frame(width: s, height: s)
+        .contentShape(Rectangle())
+        .gesture(NotePanelGestures.resize(corner: corner, frame: $frame,
+                                          bounds: bounds, onCommit: onCommit))
+        .onHover { inside in
+            hoveringCorner = inside ? corner : (hoveringCorner == corner ? nil : hoveringCorner)
+            cursor(inside ? .crosshair : .arrow)
+        }
+        .help(l10n.t("拖动此角可缩放面板"))
     }
 
     private func cursor(_ kind: CursorKind) {

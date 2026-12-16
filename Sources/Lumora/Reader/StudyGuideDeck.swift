@@ -27,8 +27,14 @@ struct VirtualStudyLayer: View {
                         // zoom and re-opened documents.
                         let sx = rect.width / logical.width
                         let sy = rect.height / logical.height
-                        StudyDeckView(cardIDs: cardIDs)
-                            .frame(width: logical.width, height: logical.height)
+                        StudyDeckView(cardIDs: cardIDs) { height in
+                            // Trim the injected page to the deck's last line: the
+                            // scroll position is preserved across the rebuild.
+                            bridge.preservingScroll {
+                                reader.updateVirtualPageContentHeight(height)
+                            }
+                        }
+                        .frame(width: logical.width, height: logical.height)
                             .scaleEffect(x: sx, y: sy, anchor: .topLeading)
                             .frame(width: rect.width, height: rect.height,
                                    alignment: .topLeading)

@@ -1,5 +1,8 @@
 import SwiftUI
 import LumoraCore
+#if canImport(AppKit)
+import AppKit
+#endif
 
 /// Custom title bar: left = logo + app name; center = current PDF name + page.
 /// (The page readout moved here from the old bottom-right pill, per design.)
@@ -46,6 +49,27 @@ public struct ReaderTopBar: View {
             Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
         }
         .modifier(WindowDragModifier())
+        // 双击顶栏 = 系统偏好里的「缩放 / 最小化 / 无」。Lumora 用的是自绘标题栏，
+        // 所以这件事要自己做（普通 SwiftUI 窗口不会自动获得双击缩放）。
+        .simultaneousGesture(TapGesture(count: 2).onEnded { TitleBarDoubleClick.perform() })
+        .help(l10n.t("双击顶栏可缩放窗口"))
+    }
+}
+
+/// Double-click behaviour for the custom title bar, matching System Settings.
+enum TitleBarDoubleClick {
+    static func perform() {
+        #if canImport(AppKit)
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        switch TitleBarDoubleClickAction.from(defaults: .standard) {
+        case .zoom:
+            window.zoom(nil)
+        case .minimize:
+            window.miniaturize(nil)
+        case .nothing:
+            break
+        }
+        #endif
     }
 }
 

@@ -146,6 +146,19 @@ struct ReaderView: View {
 
     private var chrome: some View {
         ZStack {
+            // Page-gap double-click strips sit *below* the deck and all chrome so
+            // they never steal taps from real content.
+            PageGapToggleLayer(bridge: bridge)
+
+            // Virtual study pages are rendered on top of their injected blank
+            // pages (above the ink layer) so they are interactive and scroll with
+            // the real PDF page flow — but *below* every floating tool, because
+            // the deck is a full-height white sheet that would otherwise cover
+            // the bottom-right tool palette on virtual pages.
+            VirtualStudyLayer(bridge: bridge)
+
+            MiniMapNoteMarkers(bridge: bridge)
+
             VStack {
                 Spacer()
                 HStack {
@@ -162,17 +175,6 @@ struct ReaderView: View {
             }
 
             AiPanelView()
-
-            // Page-gap double-click strips sit *below* the deck and the note
-            // panel so they never steal taps from real content.
-            PageGapToggleLayer(bridge: bridge)
-
-            // Virtual study pages are rendered on top of their injected blank
-            // pages (above the ink layer) so they are interactive and scroll
-            // with the real PDF page flow.
-            VirtualStudyLayer(bridge: bridge)
-
-            MiniMapNoteMarkers(bridge: bridge)
 
             if study.showBanner && !reader.onVirtualPage && reader.hasDocument
                 && reader.currentPage <= study.firstChapterPage {

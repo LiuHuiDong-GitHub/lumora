@@ -320,8 +320,15 @@ public struct StudyDeckView: View {
     @ObservedObject private var center = StudyGuideCenter.shared
     @ObservedObject private var l10n = L10n.shared
     private let cardIDs: [String]
+    /// Reports the sheet's *natural* height (last line of text → bottom edge) so
+    /// the injected virtual PDF page can end exactly there instead of leaving a
+    /// long blank tail below the 提交 button.
+    private let onContentHeight: ((CGFloat) -> Void)?
 
-    public init(cardIDs: [String]) { self.cardIDs = cardIDs }
+    public init(cardIDs: [String], onContentHeight: ((CGFloat) -> Void)? = nil) {
+        self.cardIDs = cardIDs
+        self.onContentHeight = onContentHeight
+    }
 
     private var cards: [StudyCard] {
         cardIDs.compactMap { id in center.doc?.cards.first(where: { $0.id == id }) }
@@ -352,14 +359,18 @@ public struct StudyDeckView: View {
 
             footer
                 .padding(.top, 48)
-
-            Spacer(minLength: 0)
         }
         .padding(.horizontal, 62)
-        .padding(.top, 48)
-        .padding(.bottom, 44)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.top, 44)
+        .padding(.bottom, 40)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.white)
+        .background(GeometryReader { geo in
+            Color.clear.preference(key: StudyDeckHeightKey.self, value: geo.size.height)
+        })
+        .onPreferenceChange(StudyDeckHeightKey.self) { height in
+            onContentHeight?(height)
+        }
         .overlay(RoundedRectangle(cornerRadius: 2, style: .continuous)
             .strokeBorder(Color.black.opacity(0.08)))
         .environment(\.colorScheme, .light)
@@ -460,5 +471,14 @@ public struct StudyDeckView: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(.tertiary)
         }
+    }
+}
+
+/// Natural height of the deck sheet (last line of text + bottom margin), used to
+/// size the injected virtual page so no blank tail is left behind.
+private struct StudyDeckHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
