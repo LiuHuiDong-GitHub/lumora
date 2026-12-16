@@ -432,11 +432,16 @@ struct VirtualStudyLayer: View {
                     let displayIndex = reader.virtualInsertIndex + idx
                     if let rect = bridge.rect(forDisplayIndex: displayIndex),
                        rect.intersects(visible) {
-                        let scale = rect.width / max(logical.width, 1)
+                        // Both the PDF page and this virtual page take their zoom
+                        // ratio from the SAME value (`pdfView.scaleFactor`, mirrored
+                        // in `reader.zoomScale`) so they always scale in lockstep.
+                        let scale = bridge.pdfView?.scaleFactor ?? CGFloat(reader.zoomScale)
                         StudyPageCard(cardIDs: cardIDs)
                             .frame(width: logical.width, height: logical.height)
                             .scaleEffect(scale, anchor: .topLeading)
-                            .frame(width: rect.width, height: rect.height, alignment: .topLeading)
+                            .frame(width: logical.width * scale,
+                                   height: logical.height * scale,
+                                   alignment: .topLeading)
                             .clipped()
                             .offset(x: rect.minX, y: rect.minY)
                     }

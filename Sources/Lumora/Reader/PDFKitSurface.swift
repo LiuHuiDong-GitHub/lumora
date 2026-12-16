@@ -73,7 +73,7 @@ struct PDFKitSurface: NSViewRepresentable {
         if let doc = reader.displayDocument ?? reader.pdfService?.document {
             pdfView.document = doc
             context.coordinator.lastSetDocument = doc
-            pdfView.scaleFactor = 1.0
+            pdfView.scaleFactor = CGFloat(ReaderState.defaultZoomScale)
         }
         bridge.pdfView = pdfView
         pdfView.onDropFile = { url in
@@ -104,9 +104,9 @@ struct PDFKitSurface: NSViewRepresentable {
         if targetDoc !== context.coordinator.lastSetDocument {
             context.coordinator.lastSetDocument = targetDoc
             pdfView.document = targetDoc
-            // Every newly opened document starts at 100% zoom. The scale
-            // notification (if it fires) keeps `reader.zoomScale` in sync.
-            pdfView.scaleFactor = 1.0
+            // Every newly opened document starts at the shared default zoom
+            // (150%). The scale notification keeps `reader.zoomScale` in sync.
+            pdfView.scaleFactor = CGFloat(ReaderState.defaultZoomScale)
         }
         pdfView.backgroundColor = nsColor(for: reader.theme)
         context.coordinator.observeScroll(of: pdfView)

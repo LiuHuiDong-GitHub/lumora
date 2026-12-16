@@ -28,7 +28,11 @@ public final class ReaderState {
     public var theme: BackgroundTheme = .glass
     public var sidebarVisible = true
     public var sidebarTab: SidebarTab = .outline
-    public private(set) var zoomScale: Double = 1.0
+    /// The single zoom ratio shared by both the real PDF pages and the virtual
+    /// study pages, so the two always scale in lockstep. A new document opens
+    /// at this value.
+    public static let defaultZoomScale: Double = 1.5
+    public private(set) var zoomScale: Double = ReaderState.defaultZoomScale
 
     // MARK: Tools
     public var activeTool: ActiveTool = .none
@@ -119,7 +123,7 @@ public final class ReaderState {
         outline = []
         isScanned = false
         currentPage = 1
-        zoomScale = 1.0
+        zoomScale = ReaderState.defaultZoomScale
         sidebarVisible = isFirstOpen
         annotations = []; notes = []; bookmarks = []
         selectedAnnotationID = nil
