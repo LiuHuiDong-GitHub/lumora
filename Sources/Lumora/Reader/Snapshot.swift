@@ -34,6 +34,31 @@ enum Snapshot {
         state.sendAiMessage("什么是监督学习？")
         render(AiPanelView().environment(state).frame(width: 900, height: 640), "ai_panel")
 
+        // 5a) AI panel with a formula-heavy answer (math block layout check)
+        state.conversations = [AIConversation(
+            title: "平衡态为什么需要零导数",
+            messages: [
+                AIMessage(role: .user, content: "请解释我引用的这段内容。", timestamp: "2026-01-01T00:00:00Z"),
+                AIMessage(role: .assistant, content: """
+                第 29 页的公式应是在讨论一个由微分方程描述的系统，例如：
+
+                \\[ \\frac{d^n y}{dt^n} = f(y) \\]
+
+                或等价形式。文中列出：
+
+                \\[ \\frac{dy}{dt} = \\frac{d^2y}{dt^2} = \\frac{d^3y}{dt^3} = \\cdots = 0 \\]
+
+                表示系统处于静止不变的状态，此时若方程右端为 f(y)，还必须满足：
+
+                \\[ f(y) = 0 \\]
+
+                也就是说，常数状态 y=y₀ 只有在 y₀ 是 f(y) 的一个零点时，才可能成为系统的平衡状态。
+                """, timestamp: "2026-01-01T00:00:01Z", model: "gpt-5.6-sol")
+            ],
+            createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:01Z")]
+        state.currentConversationID = state.conversations[0].id
+        render(AiPanelView().environment(state).frame(width: 900, height: 640), "ai_panel_math")
+
         // 5b) AI panel docked to the right rail (full reader)
         state.aiPanelMode = .side
         render(ReaderView().environment(state).frame(width: 1100, height: 720), "reader_side")

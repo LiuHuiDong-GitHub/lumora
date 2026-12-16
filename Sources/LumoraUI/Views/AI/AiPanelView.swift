@@ -252,9 +252,21 @@ struct AiHistoryPopover: View {
             .padding(.horizontal, 12).padding(.vertical, 10)
             Divider()
             ScrollView {
-                LazyVStack(spacing: 0) {
+                // History lists are short; a plain stack keeps every row alive
+                // without lazy-loading surprises.
+                VStack(spacing: 0) {
                     ForEach(Array(reader.conversations.reversed())) { conv in
-                        historyRow(conv)
+                        AiHistoryRow(conversation: conv,
+                                     isCurrent: conv.id == reader.currentConversationID,
+                                     onSelect: {
+                                         reader.selectConversation(conv.id)
+                                         onClose()
+                                     },
+                                     onDelete: {
+                                         reader.deleteConversation(conv.id)
+                                         // Nothing left to show: dismiss the list.
+                                         if reader.conversations.isEmpty { onClose() }
+                                     })
                     }
                 }
                 .padding(6)
@@ -262,34 +274,5 @@ struct AiHistoryPopover: View {
             .frame(maxHeight: 300)
         }
         .frame(width: 260)
-    }
-
-    private func historyRow(_ conv: AIConversation) -> some View {
-        let current = conv.id == reader.currentConversationID
-        return Button {
-            reader.selectConversation(conv.id)
-            onClose()
-        } label: {
-            HStack(spacing: 10) {
-                Text(conv.title)
-                    .font(.system(size: 13))
-                    .foregroundStyle(current ? .primary : .secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-                Text("\(conv.messages.count) 条")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-                if current {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(Color.accentColor)
-                }
-            }
-            .contentShape(Rectangle())
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(current ? Color.accentColor.opacity(0.08) : Color.clear)
-        }
-        .buttonStyle(.plain)
     }
 }

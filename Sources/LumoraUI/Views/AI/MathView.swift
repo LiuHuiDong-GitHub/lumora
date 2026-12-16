@@ -13,8 +13,11 @@ public struct MathView: View {
     }
 
     public var body: some View {
+        // Natural (ideal) size on both axes: a display formula must hug its own
+        // content and be centered by the caller — like ChatGPT web, where a
+        // block equation never stretches to the full column width.
         MathRowView(nodes: MathParser.parse(latex), size: size)
-            .fixedSize(horizontal: false, vertical: true)
+            .fixedSize()
     }
 }
 

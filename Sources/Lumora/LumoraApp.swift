@@ -33,7 +33,7 @@ struct LumoraApp: App {
         .windowStyle(.titleBar)
         .defaultSize(width: 480, height: 420)
 
-        WindowGroup("Lumora Help", id: "help") {
+        WindowGroup("Keyboard Shortcuts", id: "help") {
             HelpWindowView()
         }
         .windowStyle(.titleBar)
@@ -200,11 +200,12 @@ struct LumoraAICommands: Commands {
 // MARK: - Help
 
 struct LumoraHelpCommands: Commands {
+    @ObservedObject private var l10n = L10n.shared
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
         CommandGroup(replacing: .help) {
-            Button("Lumora Help") { openWindow(id: "help") }
+            Button(l10n.t("快捷键")) { openWindow(id: "help") }
                 .keyboardShortcut(KeyEquivalent("?"), modifiers: [.command])
         }
     }

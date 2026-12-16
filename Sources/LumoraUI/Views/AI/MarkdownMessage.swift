@@ -270,10 +270,7 @@ public struct MarkdownView: View {
             if Self.looksLikeLaTeX(codeText, lang: lang) {
                 // A fenced or inline block that is really a formula: typeset it
                 // instead of showing a monospace "code formula".
-                MathView(latex: MathNormalizer.stripMathDelimiters(codeText))
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 4)
-                    .textSelection(.enabled)
+                centeredMath(MathNormalizer.stripMathDelimiters(codeText))
             } else {
                 CodeBlockView(code: codeText, language: lang)
             }
@@ -287,11 +284,20 @@ public struct MarkdownView: View {
         case .separator:
             Divider().padding(.vertical, 3)
         case let .math(latex):
-            MathView(latex: latex)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.vertical, 4)
-                .textSelection(.enabled)
+            centeredMath(latex)
         }
+    }
+
+    /// Display math: keep the equation at its intrinsic width and center it in
+    /// the column (ChatGPT-web behaviour). Never let it stretch edge to edge.
+    @ViewBuilder private func centeredMath(_ latex: String) -> some View {
+        HStack(spacing: 0) {
+            Spacer(minLength: 0)
+            MathView(latex: latex)
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 5)
     }
 
     /// Ensure display math (`\[…\]`, `$$…$$`) sits on its own line so the block
