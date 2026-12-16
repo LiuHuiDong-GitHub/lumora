@@ -95,11 +95,11 @@ public struct AiPanelView: View {
             historyButton
             if mode == .bottom {
                 newConversationButton
-                floatingButton("arrow.up.right", l10n.t("移到右侧")) {
+                floatingButton("arrow.up.right", l10n.t("移到右侧"), id: "ai.dock") {
                     reader.aiPanelMode = .side
                 }
             } else {
-                floatingButton("arrow.down.left", l10n.t("移回中间")) {
+                floatingButton("arrow.down.left", l10n.t("移回中间"), id: "ai.undock") {
                     reader.aiPanelMode = .bottom
                 }
                 newConversationButton
@@ -125,12 +125,12 @@ public struct AiPanelView: View {
             .popover(isPresented: $showHistory, arrowEdge: .top) {
                 AiHistoryPopover(onClose: { showHistory = false })
             }
-            .hoverTip(l10n.t("聊天历史") + " · " + l10n.t("Esc 键退出"))
+            .hoverTipOnce(l10n.t("聊天历史") + " · " + l10n.t("Esc 键退出"), id: "ai.history")
         }
     }
 
     private var newConversationButton: some View {
-        floatingButton("plus.bubble", l10n.t("新建会话")) {
+        floatingButton("plus.bubble", l10n.t("新建会话"), id: "ai.new") {
             reader.startNewConversation()
         }
     }
@@ -138,7 +138,7 @@ public struct AiPanelView: View {
     /// Whether the history popover is open.
     @State private var showHistory = false
 
-    private func floatingButton(_ symbol: String, _ help: String,
+    private func floatingButton(_ symbol: String, _ help: String, id: String,
                                 action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
@@ -150,7 +150,7 @@ public struct AiPanelView: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .hoverTip(help + " · " + l10n.t("Esc 键退出"))
+        .hoverTipOnce(help + " · " + l10n.t("Esc 键退出"), id: id)
     }
 
     /// ChatGPT-web-like surface: solid white (light) / near-black (dark).
@@ -217,7 +217,7 @@ public struct AiPanelView: View {
             }
             .buttonStyle(.plain)
             .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
-            .hoverTip(l10n.t("发送"))
+            .hoverTipOnce(l10n.t("发送"), id: "ai.panel.send")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)

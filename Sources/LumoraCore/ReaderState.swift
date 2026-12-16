@@ -71,6 +71,14 @@ public final class ReaderState {
     public private(set) var ocrIndexProgress: Double = 0
     private var ocrIndexToken: OCRCancelToken?
 
+    // MARK: RAG (structured full-book index)
+    /// Paragraph/page chunks covering the whole book, used as AI context on
+    /// demand (Q&A, quizzes, section knowledge) and persisted in `.lumora`.
+    public private(set) var pdfChunks: [PDFChunk] = []
+    public private(set) var isRagIndexing = false
+    public private(set) var ragIndexProgress: Double = 0
+    private var ragTask: Task<Void, Never>?
+
     // MARK: AI
     public var aiPanelMode: AiPanelMode = .collapsed
     public var conversations: [AIConversation] = []
@@ -131,6 +139,8 @@ public final class ReaderState {
         searchText = ""; searchResults = []
         ocrTextByPage = [:]; isOcrIndexing = false; ocrIndexProgress = 0
         ocrIndexToken?.cancel(); ocrIndexToken = nil
+        pdfChunks = []; isRagIndexing = false; ragIndexProgress = 0
+        ragTask?.cancel(); ragTask = nil
         aiPanelMode = .collapsed
         conversations = []; currentConversationID = nil
         quotedAnnotationText = nil
@@ -181,6 +191,8 @@ public final class ReaderState {
                         }
                     }
                 }
+                // Build the RAG index of the whole book once it's open.
+                st.startRagIndexingIfNeeded()
             }
         }
     }
@@ -201,6 +213,8 @@ public final class ReaderState {
         ocrStatus = .idle
         ocrTextByPage = [:]; isOcrIndexing = false; ocrIndexProgress = 0
         ocrIndexToken?.cancel(); ocrIndexToken = nil
+        pdfChunks = []; isRagIndexing = false; ragIndexProgress = 0
+        ragTask?.cancel(); ragTask = nil
         aiPanelMode = .collapsed
         isDirty = false
         displayDocument = nil
@@ -643,6 +657,73 @@ public final class ReaderState {
         }
     }
 
+    // MARK: - RAG index & retrieval
+
+    /// Build the structured full-book chunk index in the background if it isn't
+    /// present yet. The chunks persist into the `.lumora` file via auto-save.
+    public func startRagIndexingIfNeeded() {
+        guard pdfChunks.isEmpty, !isRagIndexing, let path = pdfInfo.fileURL else { return }
+        let url = URL(fileURLWithPath: path)
+        isRagIndexing = true
+        ragIndexProgress = 0
+        ragTask?.cancel()
+        ragTask = Task.detached(priority: .utility) {
+            let service = PDFKitDocumentService()
+            let chunks = service.extractChunks(
+                url: url,
+                onProgress: { p in Task { @MainActor in ReaderState.shared.ragIndexProgress = p } },
+                isCancelled: { Task.isCancelled })
+            await MainActor.run {
+                let s = ReaderState.shared
+                guard !Task.isCancelled else { s.isRagIndexing = false; return }
+                s.pdfChunks = chunks
+                s.isRagIndexing = false
+                s.ragIndexProgress = 1
+                if !chunks.isEmpty { s.isDirty = true }   // persist to .lumora
+            }
+        }
+    }
+
+    /// Keyword-scored retrieval over the book chunks (top-N by term overlap).
+    /// This is what AI Q&A, quiz generation and section knowledge call to pull
+    /// the most relevant passages on demand — the app's “RAG read”.
+    public func ragSearch(_ query: String, limit: Int = 5) -> [PDFChunk] {
+        Self.ragSearch(in: pdfChunks, query: query, limit: limit)
+    }
+
+    static func ragSearch(in chunks: [PDFChunk], query: String, limit: Int) -> [PDFChunk] {
+        let terms = ragTerms(query)
+        guard !terms.isEmpty, !chunks.isEmpty else { return [] }
+        var scored: [(chunk: PDFChunk, score: Int)] = []
+        for chunk in chunks {
+            let lower = chunk.text.lowercased()
+            var score = 0
+            for t in terms where lower.contains(t) { score += 1 }
+            if score > 0 { scored.append((chunk, score)) }
+        }
+        return scored
+            .sorted { $0.score != $1.score ? $0.score > $1.score : $0.chunk.pageNumber < $1.chunk.pageNumber }
+            .prefix(limit)
+            .map(\.chunk)
+    }
+
+    /// Query terms: words split on whitespace/punctuation, plus CJK 2-grams so
+    /// Chinese questions match without a word segmenter.
+    static func ragTerms(_ query: String) -> [String] {
+        let lowered = query.lowercased()
+        let seps = CharacterSet.whitespacesAndNewlines
+            .union(.punctuationCharacters).union(.symbols)
+        var terms = Set<String>()
+        for word in lowered.components(separatedBy: seps) where !word.isEmpty {
+            let chars = Array(word)
+            if chars.count >= 2 { terms.insert(word) }
+            if chars.count >= 2 {
+                for i in 0..<(chars.count - 1) { terms.insert(String(chars[i...i + 1])) }
+            }
+        }
+        return Array(terms.filter { $0.count >= 2 })
+    }
+
     // MARK: - AI
 
     public func currentConversation() -> AIConversation? {
@@ -675,55 +756,69 @@ public final class ReaderState {
         aiPanelMode = .bottom
     }
 
-    /// Begin a quote-based question from an ink annotation: crop the page region
-    /// under the strokes and open the AI composer with that image chip.
+    /// Begin a quote-based question from an ink annotation: capture the whole
+    /// page as a screenshot with the user's ink strokes drawn on top, OCR it so
+    /// the real text lands in the AI context, and open the composer with the
+    /// ink chip. Even a single drawn line triggers a full-page quote.
     public func quoteAnnotation(_ annotation: Annotation) {
         selectedAnnotationID = nil
         aiPanelMode = .input
         quotedAnnotationLabel = "手写笔迹截选 · 第 \(annotation.pageNumber) 页"
 
-        // Capture the actual quoted content so the panel can show it and the LLM
-        // can use it as context. Text annotations carry their text directly;
-        // ink annotations use the page's text layer, then the whole-page OCR,
-        // and finally a background OCR of the region itself (scanned pages).
-        var alreadyHasText = false
+        let page = annotation.pageNumber
+        let strokes = annotation.strokes
+        let inkDesc = Self.inkDescription(strokes)
+
+        // Text annotation carries its text directly; ink annotations fall back
+        // to the page text layer, then the cached whole-page OCR.
         if annotation.kind == .text,
            let t = annotation.text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
-            quotedAnnotationText = t
-            alreadyHasText = true
+            quotedAnnotationText = Self.quoteText(page: page, strokes: strokes, ocr: t)
+        } else if let layer = pdfService?.textUnderAnnotation(annotation),
+                  !layer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            quotedAnnotationText = Self.quoteText(page: page, strokes: strokes, ocr: layer)
+        } else if let cached = ocrTextByPage[page],
+                  !cached.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            quotedAnnotationText = Self.quoteText(page: page, strokes: strokes, ocr: cached)
         } else {
-            var content = pdfService?.textUnderAnnotation(annotation)
-            if content?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
-                content = ocrTextByPage[annotation.pageNumber]
-            }
-            let trimmed = content?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            quotedAnnotationText = trimmed.isEmpty ? nil : trimmed
-            alreadyHasText = !trimmed.isEmpty
+            quotedAnnotationText = nil   // filled by background OCR below
         }
 
         guard let service = pdfService else { return }
         Task.detached(priority: .userInitiated) {
-            let img = service.annotationCropImage(annotation, maxWidth: 460)
-            // Scanned page with no cached OCR → recognize the region itself so
-            // the model still gets real content rather than only the label.
-            var ocrText: String? = nil
-            if !alreadyHasText {
-                ocrText = service.ocrTextUnder(annotation)
-            }
+            // Whole-page screenshot with ink strokes drawn on top.
+            let img = service.fullPageImageWithInk(pageNumber: page, strokes: strokes, maxWidth: 1400)
+            // OCR the page image so scanned pages / figures also yield real text.
+            let ocrText = img.flatMap { service.ocrImage($0) }?.trimmingCharacters(in: .whitespacesAndNewlines)
             await MainActor.run {
                 let s = ReaderState.shared
                 s.quotedAnnotationImage = img
-                if s.quotedAnnotationText == nil {
-                    if let ocrText {
-                        s.quotedAnnotationText = ocrText
-                    } else if let pageOCR = s.ocrTextByPage[annotation.pageNumber],
-                              !pageOCR.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        s.quotedAnnotationText = pageOCR
-                    }
+                if s.quotedAnnotationText == nil, let ocrText, !ocrText.isEmpty {
+                    s.quotedAnnotationText = Self.quoteText(page: page, strokes: strokes, ocr: ocrText)
                 }
                 s.aiPanelMode = .input
             }
         }
+    }
+
+    /// Build the quoted content text: ink annotation header + the page text.
+    private static func quoteText(page: Int, strokes: [Stroke], ocr: String) -> String {
+        "【第 \(page) 页整页截图 \(inkDescription(strokes))】\n\(ocr)"
+    }
+
+    /// Human-readable description of the user's ink marks.
+    private static func inkDescription(_ strokes: [Stroke]) -> String {
+        guard !strokes.isEmpty else { return "（无可见笔迹）" }
+        let colors = Set(strokes.map { $0.colorHex.uppercased() }).sorted()
+        let names = colors.map { hex -> String in
+            switch hex {
+            case "#FF3B30": return "红色"
+            case "#34C759": return "绿色"
+            case "#007AFF": return "蓝色"
+            default: return hex
+            }
+        }.joined(separator: "/")
+        return "(\(names)手写笔迹 \(strokes.count) 条线)"
     }
 
     public func clearQuote() {
@@ -776,7 +871,11 @@ public final class ReaderState {
 
         // The real quoted content (falling back to the label) is sent to the LLM.
         let aiContext: String? = (quote?.isEmpty == false) ? quote : quoteLabel
-        let stream = AIService.shared.streamReply(to: trimmed, context: aiContext)
+        // Pull the most relevant book passages (RAG) to ground the answer.
+        let ragSnippets = ragSearch(trimmed, limit: 5)
+            .map { "【\($0.section) · 第 \($0.pageNumber) 页】\($0.text)" }
+        let stream = AIService.shared.streamReply(to: trimmed, context: aiContext,
+                                                  ragSnippets: ragSnippets)
 
         Task { @MainActor in
             var acc = ""
@@ -918,7 +1017,8 @@ public final class ReaderState {
             pdfPageCount: pdfInfo.pageCount, isScanned: isScanned,
             outline: outline, ocrTextByPage: [:],
             annotations: annotations, notes: notes, bookmarks: bookmarks,
-            aiConversations: conversations, createdAt: now, updatedAt: now)
+            aiConversations: conversations, chunks: pdfChunks,
+            createdAt: now, updatedAt: now)
     }
 
     public func applyNotesFile(_ file: LumoraNotesFile) {
@@ -927,6 +1027,7 @@ public final class ReaderState {
         notes = file.notes
         bookmarks = file.bookmarks
         conversations = file.aiConversations
+        pdfChunks = file.chunks ?? []
         isDirty = false
         updateOutlineMarkers()
     }

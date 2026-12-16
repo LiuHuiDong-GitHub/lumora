@@ -51,7 +51,7 @@ public struct BottomSearchBarView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .hoverTip(l10n.t("实时语音识别"))
+            .hoverTipOnce(l10n.t("实时语音识别"), id: "bottom.mic")
 
             Button {
                 SpeechService.shared.stop()
@@ -68,7 +68,7 @@ public struct BottomSearchBarView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .hoverTip(l10n.t("向 AI 提问（点击展开）") + " · " + l10n.t("Esc 键退出"))
+            .hoverTipOnce(l10n.t("向 AI 提问（点击展开）") + " · " + l10n.t("Esc 键退出"), id: "bottom.ask")
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 4)          // 25% less row height than before
@@ -136,7 +136,7 @@ public struct BottomSearchBarView: View {
                         .foregroundStyle(SpeechService.shared.isRunning ? Color.red : .secondary)
                 }
                 .buttonStyle(.plain)
-                .hoverTip(l10n.t("实时语音识别"))
+                .hoverTipOnce(l10n.t("实时语音识别"), id: "bottom.composer.mic")
 
                 Spacer()
 
@@ -146,7 +146,7 @@ public struct BottomSearchBarView: View {
                     Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .hoverTip(l10n.t("关闭"))
+                .hoverTipOnce(l10n.t("关闭"), id: "bottom.close")
 
                 Button(action: send) {
                     Image(systemName: "arrow.up")
@@ -157,7 +157,7 @@ public struct BottomSearchBarView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
-                .hoverTip(l10n.t("发送"))
+                .hoverTipOnce(l10n.t("发送"), id: "bottom.send")
             }
         }
         .padding(14)

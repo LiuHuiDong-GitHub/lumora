@@ -74,22 +74,37 @@ public final class AIService {
         }
     }
 
-    private func makePrompt(_ userText: String, _ context: String?) -> String {
-        context.map { ctx in
-            """
+    private func makePrompt(_ userText: String, _ context: String?, rag: [String]) -> String {
+        var sections: [String] = []
+        if let ctx = context, !ctx.isEmpty {
+            sections.append("""
             用户正在阅读 PDF，并选中/标注了以下内容作为引用：
             <<< \(ctx) >>>
+            """)
+        }
+        if !rag.isEmpty {
+            let body = rag.joined(separator: "\n---\n")
+            sections.append("""
+            以下是本书中与问题最相关的原文片段（RAG 检索自全书）：
+            <<<
+            \(body)
+            >>>
+            """)
+        }
+        guard !sections.isEmpty else { return userText }
+        return sections.joined(separator: "\n\n") + """
 
-            用户提问：\(userText)
 
-            请基于引用内容与 PDF 上下文，用中文简洁、准确地回答；若无法从引用推断，请说明。
-            """
-        } ?? userText
+        用户提问：\(userText)
+
+        请优先基于上述引用与原文片段回答，并尽量结合全书上下文；用中文简洁、准确地作答，必要时标注来源页码；若无法从材料推断，请说明。
+        """
     }
 
     /// Streaming reply for the AI panel (token-by-token, like ChatGPT).
-    public func streamReply(to userText: String, context: String?) -> AsyncThrowingStream<String, Error> {
-        streamChat(prompt: makePrompt(userText, context))
+    public func streamReply(to userText: String, context: String?,
+                            ragSnippets: [String] = []) -> AsyncThrowingStream<String, Error> {
+        streamChat(prompt: makePrompt(userText, context, rag: ragSnippets))
     }
 
     /// One-shot completion (collects a stream). Kept for headless self-tests.

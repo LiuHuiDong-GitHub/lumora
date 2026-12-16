@@ -50,14 +50,16 @@ public struct ToolbarView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .hoverTip(toolsCollapsed ? l10n.t("展开工具") : l10n.t("收起工具"))
+        .hoverTipOnce(toolsCollapsed ? l10n.t("展开工具") : l10n.t("收起工具"),
+                      id: "toolbar.collapse")
     }
 
     @ViewBuilder private func toolButton(_ tool: ActiveTool) -> some View {
         GlassCircleButton(symbol: tool.symbolName,
                           active: reader.activeTool == tool,
                           size: 32,
-                          help: "\(l10n.t(tool.label)) · \(l10n.t("Esc 键退出"))") {
+                          help: "\(l10n.t(tool.label)) · \(l10n.t("Esc 键退出"))",
+                          tipId: "tool.\(tool.rawValue)") {
             withAnimation(.snappy) { reader.tapTool(tool) }
         }
         .overlay(RightClickCatcher { openConfig(tool) })

@@ -180,6 +180,172 @@ public final class PDFKitDocumentService {
         return pageText
     }
 
+    /// Render the whole page as an image with the ink strokes drawn on top, so
+    /// the quoted screenshot (shown in the AI composer and OCR'd for the model)
+    /// visibly carries the user's marks.
+    public func fullPageImageWithInk(pageNumber: Int, strokes: [Stroke],
+                                     maxWidth: CGFloat = 1400) -> PlatformImage? {
+        guard let doc = document, let page = doc.page(at: pageNumber - 1) else { return nil }
+        let bounds = page.bounds(for: .mediaBox)
+        guard bounds.width > 0 else { return nil }
+        let aspect = bounds.height / bounds.width
+        let w = maxWidth, h = w * aspect
+        let thumb = page.thumbnail(of: CGSize(width: w, height: h), for: .mediaBox)
+
+        #if canImport(AppKit)
+        guard let cg = thumb.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return thumb }
+        #elseif canImport(UIKit)
+        guard let cg = thumb.cgImage else { return thumb }
+        #endif
+        let pxW = cg.width, pxH = cg.height
+        guard pxW > 0, pxH > 0,
+              let ctx = CGContext(data: nil, width: pxW, height: pxH,
+                                  bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return thumb
+        }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: pxW, height: pxH))
+
+        // Ink coordinates are normalized with a top-left origin; the bitmap's
+        // origin is bottom-left, so flip Y while mapping to pixels.
+        let lineScale = CGFloat(pxW) / max(w, 1)
+        for stroke in strokes where stroke.points.count >= 2 {
+            ctx.setStrokeColor(Self.cgColor(hex: stroke.colorHex))
+            ctx.setLineWidth(CGFloat(stroke.lineWidth) * lineScale)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            ctx.beginPath()
+            for (i, p) in stroke.points.enumerated() {
+                let pt = CGPoint(x: CGFloat(p.x) * CGFloat(pxW),
+                                 y: (1 - CGFloat(p.y)) * CGFloat(pxH))
+                if i == 0 { ctx.move(to: pt) } else { ctx.addLine(to: pt) }
+            }
+            ctx.strokePath()
+        }
+
+        guard let out = ctx.makeImage() else { return thumb }
+        #if canImport(AppKit)
+        return NSImage(cgImage: out, size: NSSize(width: out.width, height: out.height))
+        #elseif canImport(UIKit)
+        return UIImage(cgImage: out)
+        #endif
+    }
+
+    /// OCR an already-rendered `PlatformImage` (used for the whole-page quote).
+    public func ocrImage(_ image: PlatformImage) -> String? {
+        #if canImport(AppKit)
+        var rect = NSRect(origin: .zero, size: image.size)
+        guard let cg = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return nil }
+        #elseif canImport(UIKit)
+        guard let cg = image.cgImage else { return nil }
+        #endif
+        let text = OCRTextService.recognizeText(cg).trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
+    // MARK: - RAG chunk extraction
+
+    /// Structure the whole book into retrievable chunks. Electronic PDFs use
+    /// the text layer; pages without a text layer fall back to Vision OCR (so
+    /// scanned pages, figure captions and formulas still enter the index).
+    /// Loads its own `PDFDocument` from `url` to stay off the on-screen view.
+    public func extractChunks(url: URL,
+                              onProgress: @escaping (Double) -> Void = { _ in },
+                              isCancelled: @escaping () -> Bool = { false }) -> [PDFChunk] {
+        guard let doc = PDFDocument(url: url) else { return [] }
+        let total = max(1, doc.pageCount)
+        let now = ISO8601DateFormatter().string(from: Date())
+
+        var sectionByPage: [Int: String] = [:]
+        if let root = doc.outlineRoot {
+            func walk(_ o: PDFOutline, inherit: String) {
+                for i in 0..<o.numberOfChildren {
+                    guard let kid = o.child(at: i) else { continue }
+                    let name = (kid.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let title = name.isEmpty ? inherit : name
+                    if let dest = kid.destination, let p = dest.page {
+                        sectionByPage[doc.index(for: p)] = title
+                    }
+                    walk(kid, inherit: title)
+                }
+            }
+            walk(root, inherit: "")
+        }
+
+        var chunks: [PDFChunk] = []
+        var lastSection = ""
+        for i in 0..<doc.pageCount {
+            if isCancelled() { break }
+            guard let page = doc.page(at: i) else {
+                onProgress(Double(i + 1) / Double(total)); continue
+            }
+            if let s = sectionByPage[i], !s.isEmpty { lastSection = s }
+            let section = lastSection.isEmpty ? "第 \(i + 1) 页" : lastSection
+
+            var text = page.string ?? ""
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let cg = OCRTextService.render(page) {
+                text = OCRTextService.recognizeText(cg)
+            }
+            for para in Self.paragraphs(from: text) {
+                chunks.append(PDFChunk(pageNumber: i + 1, section: section,
+                                       kind: .text, text: para, createdAt: now))
+            }
+            onProgress(Double(i + 1) / Double(total))
+        }
+        return chunks
+    }
+
+    /// Split a page's raw text into ~400-char paragraph chunks (blank lines or
+    /// length both terminate a chunk; very long lines are hard-wrapped). Very
+    /// short fragments are discarded.
+    static func paragraphs(from text: String, maxLen: Int = 400) -> [String] {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        var out: [String] = []
+        var buffer = ""
+        func flush() {
+            let t = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.count >= 12 { out.append(t) }
+            buffer.removeAll(keepingCapacity: true)
+        }
+        func appendPiece(_ piece: String) {
+            if !buffer.isEmpty, buffer.count + piece.count + 1 > maxLen { flush() }
+            if !buffer.isEmpty { buffer += " " }
+            buffer += piece
+        }
+        for rawLine in normalized.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { flush(); continue }
+            if line.count <= maxLen {
+                appendPiece(line)
+            } else {
+                // Hard-wrap a single very long line (e.g. CJK pages without
+                // line breaks) into maxLen windows so no chunk is oversized.
+                var idx = line.startIndex
+                while idx < line.endIndex {
+                    let end = line.index(idx, offsetBy: maxLen, limitedBy: line.endIndex) ?? line.endIndex
+                    appendPiece(String(line[idx..<end]))
+                    flush()
+                    idx = end
+                }
+            }
+        }
+        flush()
+        return out
+    }
+
+    private static func cgColor(hex: String) -> CGColor {
+        var s = hex.trimmingCharacters(in: .whitespaces).uppercased()
+        if s.hasPrefix("#") { s.removeFirst() }
+        var v: UInt64 = 0
+        Scanner(string: s).scanHexInt64(&v)
+        let r = CGFloat((v >> 16) & 0xFF) / 255
+        let g = CGFloat((v >> 8) & 0xFF) / 255
+        let b = CGFloat(v & 0xFF) / 255
+        return CGColor(red: r, green: g, blue: b, alpha: 1)
+    }
+
     /// OCR the region under an ink annotation. Used for scanned pages (no text
     /// layer) so the quoted context is never just a label — the model receives
     /// the actual printed text / formula beneath the strokes.

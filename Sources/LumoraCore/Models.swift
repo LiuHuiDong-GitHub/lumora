@@ -238,6 +238,25 @@ public enum OcrStatus: Equatable {
     case failed(String)
 }
 
+/// One retrievable unit of the book's content for RAG (a paragraph, an OCR'd
+/// figure caption, or a formula block), tagged with its page and section.
+public enum ChunkKind: String, Codable { case text, image, formula }
+
+public struct PDFChunk: Codable, Identifiable, Equatable {
+    public var id: String
+    public var pageNumber: Int
+    /// Nearest chapter/section title at ingest time (or “第 N 页”).
+    public var section: String
+    public var kind: ChunkKind
+    public var text: String
+    public var createdAt: String
+    public init(id: String = UUID().uuidString, pageNumber: Int, section: String,
+                kind: ChunkKind = .text, text: String, createdAt: String) {
+        self.id = id; self.pageNumber = pageNumber; self.section = section
+        self.kind = kind; self.text = text; self.createdAt = createdAt
+    }
+}
+
 public struct LumoraNotesFile: Codable {
     public var schemaVersion: Int
     public var appVersion: String
@@ -251,6 +270,10 @@ public struct LumoraNotesFile: Codable {
     public var notes: [Note]
     public var bookmarks: [Bookmark]
     public var aiConversations: [AIConversation]
+    /// Structured RAG index of the book, built once on open and reused by AI
+    /// Q&A, quiz generation and section knowledge. Optional for backward
+    /// compatibility with older `.lumora` files (missing key → nil).
+    public var chunks: [PDFChunk]?
     public var createdAt: String
     public var updatedAt: String
 
@@ -258,13 +281,15 @@ public struct LumoraNotesFile: Codable {
                 pdfFileName: String, pdfFilePath: String?, pdfPageCount: Int,
                 isScanned: Bool, outline: [OutlineItem], ocrTextByPage: [String: String],
                 annotations: [Annotation], notes: [Note], bookmarks: [Bookmark],
-                aiConversations: [AIConversation], createdAt: String, updatedAt: String) {
+                aiConversations: [AIConversation], chunks: [PDFChunk]? = nil,
+                createdAt: String, updatedAt: String) {
         self.schemaVersion = schemaVersion; self.appVersion = appVersion
         self.pdfFileName = pdfFileName; self.pdfFilePath = pdfFilePath
         self.pdfPageCount = pdfPageCount; self.isScanned = isScanned
         self.outline = outline; self.ocrTextByPage = ocrTextByPage
         self.annotations = annotations; self.notes = notes
         self.bookmarks = bookmarks; self.aiConversations = aiConversations
+        self.chunks = chunks
         self.createdAt = createdAt; self.updatedAt = updatedAt
     }
 }

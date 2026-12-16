@@ -148,7 +148,7 @@ struct HoverTipModifier: ViewModifier {
             .onDisappear { showTask?.cancel() }
             .overlay(alignment: side == .leading ? .leading : .trailing) {
                 if visible, !text.isEmpty {
-                    bubble
+                    TipBubble(text: text)
                         .alignmentGuide(side == .leading ? .leading : .trailing) { d in
                             side == .leading ? d[.trailing] + 8 : d[.leading] - 8
                         }
@@ -157,8 +157,87 @@ struct HoverTipModifier: ViewModifier {
                 }
             }
     }
+}
 
-    private var bubble: some View {
+/// Tracks which tooltip bubbles have already been shown today so each button
+/// only tips once per day (keyed by date + button id).
+public struct TipTracker {
+    public static let shared = TipTracker()
+    private let defaults = UserDefaults.standard
+    private init() {}
+
+    private var dayKey: String {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        return df.string(from: Date())
+    }
+
+    func cacheKey(for id: String) -> String { "tipShown.\(dayKey).\(id)" }
+
+    func isShown(_ id: String) -> Bool {
+        defaults.bool(forKey: cacheKey(for: id))
+    }
+
+    func markShown(_ id: String) {
+        defaults.set(true, forKey: cacheKey(for: id))
+    }
+}
+
+/// Same hover-tip behavior as `HoverTipModifier`, but only shown the first time
+/// the user hovers this specific button each calendar day.
+extension View {
+    func hoverTipOnce(_ text: String, id: String,
+                      side: TipSide = .leading, delay: Double = 0.5) -> some View {
+        modifier(HoverTipOnceModifier(text: text, id: id, side: side, delay: delay))
+    }
+}
+
+struct HoverTipOnceModifier: ViewModifier {
+    let text: String
+    let id: String
+    let side: TipSide
+    let delay: Double
+
+    @State private var hovering = false
+    @State private var visible = false
+    @State private var showTask: Task<Void, Never>?
+
+    private var cacheKey: String { TipTracker.shared.cacheKey(for: id) }
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { isIn in
+                hovering = isIn
+                if isIn, !TipTracker.shared.isShown(id), !text.isEmpty {
+                    showTask?.cancel()
+                    showTask = Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(delay))
+                        guard !Task.isCancelled, hovering, !TipTracker.shared.isShown(id) else { return }
+                        TipTracker.shared.markShown(id)
+                        withAnimation(.easeOut(duration: 0.12)) { visible = true }
+                    }
+                } else {
+                    withAnimation(.easeOut(duration: 0.10)) { visible = false }
+                }
+            }
+            .onDisappear { showTask?.cancel() }
+            .overlay(alignment: side == .leading ? .leading : .trailing) {
+                if visible, !text.isEmpty {
+                    TipBubble(text: text)
+                        .alignmentGuide(side == .leading ? .leading : .trailing) { d in
+                            side == .leading ? d[.trailing] + 8 : d[.leading] - 8
+                        }
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
+            }
+    }
+}
+
+/// Shared bubble rendering for hover tips.
+struct TipBubble: View {
+    let text: String
+    var body: some View {
         Text(text)
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(.primary)
@@ -258,13 +337,16 @@ public struct GlassCircleButton: View {
     public var active: Bool
     public var size: CGFloat
     public var help: String?
+    /// Stable per-button id used for the once-per-day hover tip.
+    public var tipId: String?
     public let action: () -> Void
     @State private var hovered = false
 
     public init(symbol: String, active: Bool = false, size: CGFloat = 32,
-                help: String? = nil, action: @escaping () -> Void) {
+                help: String? = nil, tipId: String? = nil,
+                action: @escaping () -> Void) {
         self.symbol = symbol; self.active = active; self.size = size
-        self.help = help; self.action = action
+        self.help = help; self.tipId = tipId ?? symbol; self.action = action
     }
 
     private var glyphColor: Color {
@@ -293,6 +375,6 @@ public struct GlassCircleButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-        .hoverTip(help ?? "")
+        .hoverTipOnce(help ?? "", id: tipId ?? symbol)
     }
 }
