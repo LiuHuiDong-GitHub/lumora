@@ -71,6 +71,14 @@ public enum ActiveTool: String, CaseIterable, Identifiable, Codable {
         case .eraser: return "橡皮擦"; case .none: return "工具菜单"
         }
     }
+    /// Whether right-clicking the tool opens a configuration popover. The eraser
+    /// has no options (its old “全部收起” entry was removed), so it never shows one.
+    public var hasConfigPanel: Bool {
+        switch self {
+        case .draw, .text: return true
+        case .eraser, .none: return false
+        }
+    }
 }
 
 /// Page-normalized point (0…1, top-left origin). Anchoring ink to a page —

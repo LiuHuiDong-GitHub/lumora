@@ -1,23 +1,29 @@
 import SwiftUI
 import LumoraCore
-import LumoraUI
 import PhotosUI
 #if canImport(AppKit)
 import AppKit
 #endif
 
 /// Three-mode note workspace: text, live handwriting canvas, and ordered image gallery.
-struct WriteNotesSheet: View {
+public struct WriteNotesSheet: View {
     @Environment(ReaderState.self) private var reader
     @ObservedObject private var l10n = L10n.shared
     @Environment(\.dismiss) private var dismiss
 
-    let annotationID: String
-    let pageNumber: Int
+    private let annotationID: String
+    private let pageNumber: Int
     /// When set, the sheet is a pure editor: on save it hands the text back to
     /// the caller (e.g. a study-guide fill-in field) and does **not** write a
     /// note to the page.
-    var onCommit: ((String) -> Void)? = nil
+    private let onCommit: ((String) -> Void)?
+
+    public init(annotationID: String, pageNumber: Int,
+                onCommit: ((String) -> Void)? = nil) {
+        self.annotationID = annotationID
+        self.pageNumber = pageNumber
+        self.onCommit = onCommit
+    }
 
     @State private var text = ""
     @State private var source: NoteSource = .keyboard
@@ -37,7 +43,7 @@ struct WriteNotesSheet: View {
         var id: String { rawValue }
     }
 
-    var body: some View {
+    public var body: some View {
         VStack(spacing: 18) {
             header
             modePicker

@@ -64,8 +64,7 @@ struct PDFKitSurface: NSViewRepresentable {
         let pdfView = ZoomScrollPDFView(frame: .zero)
         pdfView.displayMode = .singlePageContinuous
         pdfView.displayDirection = .vertical
-        pdfView.displaysPageBreaks = true
-        pdfView.pageBreakMargins = NSEdgeInsets(top: 8, left: 0, bottom: 8, right: 0)
+        applyPageGaps(to: pdfView, collapsed: reader.pageGapsCollapsed)
         // We manage the scale explicitly so a freshly opened PDF always starts
         // at 100% instead of PDFKit's fit-to-width auto-scale.
         pdfView.autoScales = false
@@ -111,6 +110,18 @@ struct PDFKitSurface: NSViewRepresentable {
         pdfView.backgroundColor = nsColor(for: reader.theme)
         context.coordinator.observeScroll(of: pdfView)
 
+        // Merge / restore page gaps when the user double-clicks a gap. PDFKit
+        // re-lays out the pages, then the overlay is nudged so ink and virtual
+        // pages follow the new geometry.
+        if context.coordinator.lastGapCollapsed != reader.pageGapsCollapsed {
+            context.coordinator.lastGapCollapsed = reader.pageGapsCollapsed
+            applyPageGaps(to: pdfView, collapsed: reader.pageGapsCollapsed)
+            DispatchQueue.main.async {
+                pdfView.layoutDocumentView()
+                reader.bumpDisplay()
+            }
+        }
+
         // Perform the requested navigation only when the token changes —
         // ordinary state changes never re-jump the scroll position.
         if let nav = reader.navigation,
@@ -130,6 +141,16 @@ struct PDFKitSurface: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(reader: reader) }
 
+    /// Gaps between pages: 8pt above + 8pt below when visible, zero when the
+    /// user collapsed them. Shadows are dropped too so the document reads as a
+    /// single uninterrupted sheet.
+    private func applyPageGaps(to pdfView: PDFView, collapsed: Bool) {
+        pdfView.displaysPageBreaks = !collapsed
+        pdfView.pageBreakMargins = collapsed
+            ? NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+            : NSEdgeInsets(top: 8, left: 0, bottom: 8, right: 0)
+    }
+
     // MARK: Coordinator
 
     @MainActor final class Coordinator: NSObject {
@@ -140,6 +161,8 @@ struct PDFKitSurface: NSViewRepresentable {
         // notifications and can recursively lock CoreGraphics).
         var lastSetDocument: PDFDocument?
         var lastNavID: UUID?
+        /// Last applied page-gap state (false = gaps visible).
+        var lastGapCollapsed: Bool?
         private var observingScroll = false
         init(reader: ReaderState) { self.reader = reader }
 

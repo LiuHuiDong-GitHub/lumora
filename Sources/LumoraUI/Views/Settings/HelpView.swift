@@ -28,7 +28,8 @@ public struct HelpContent: View {
         ("拖拽 PDF 到窗口", "打开该 PDF"),
         ("Esc", "退出当前工具；收起 AI 面板"),
         ("按住空格", "实时语音输入（AI 面板打开时）"),
-        ("触控板双指捏合 / Ctrl+滚轮", "页面缩放")
+        ("触控板双指捏合 / Ctrl+滚轮", "页面缩放"),
+        ("双击页与页之间的空隙", "合并为 0 间距（再双击恢复）")
     ]
 
     public var body: some View {

@@ -81,8 +81,45 @@ enum Snapshot {
         // 6) Toolbar
         render(ToolbarView().environment(state).frame(width: 120, height: 260), "toolbar")
 
+        // 7) AI 导学 deck — the virtual pages are ONE continuous sheet with a
+        //    single 提交 button right under the last question.
+        StudyGuideCenter.shared.installDeck(Snapshot.demoDeck(), pdfURL: nil)
+        state.rebuildDisplayDocument()
+        let deckIDs = StudyGuideCenter.shared.doc?.cards.map(\.id) ?? []
+        render(StudyDeckView(cardIDs: deckIDs)
+                .frame(width: 612, height: state.virtualPageSize.height), "study_deck")
+        StudyGuideCenter.shared.documentClosed()
+        state.rebuildDisplayDocument()
+
+        // 8) Page gaps collapsed (double-click a gap merges every page)
+        state.pageGapsCollapsed = true
+        render(ReaderView().environment(state).frame(width: 1100, height: 720), "reader_gap0")
+        state.pageGapsCollapsed = false
+
         print("SNAPSHOTS_WRITTEN")
         NSApplication.shared.terminate(nil)
+    }
+
+    /// Small stand-in deck used only for snapshots.
+    private static func demoDeck() -> StudyGuideDoc {
+        var cards: [StudyCard] = [
+            StudyCard(kind: .preStudy, title: "第一章前 · 前置数学与推导训练",
+                      prompt: "复习导数与极限的关系。")
+        ]
+        cards.append(StudyCard(kind: .question, title: "梯度为零意味着什么？", level: 1,
+                               chapter: "第 1 章", prompt: "下列哪一项正确？",
+                               questionKind: .singleChoice,
+                               choices: [StudyChoice(text: "局部极值的必要条件"),
+                                         StudyChoice(text: "函数必然取最大值"),
+                                         StudyChoice(text: "函数一定可微")],
+                               correctIndex: 0))
+        cards.append(StudyCard(kind: .question, title: "用一句话解释泰勒展开", level: 2,
+                               chapter: "第 1 章", prompt: "请写下你的理解。",
+                               questionKind: .shortAnswer))
+        return StudyGuideDoc(bookFileName: "Lumora 示例文档.pdf", subject: "微积分",
+                             isMathBook: true, firstChapterPage: 1, cards: cards,
+                             generatedAt: "2026-01-01T00:00:00Z",
+                             updatedAt: "2026-01-01T00:00:00Z")
     }
 
     private static func render(_ view: some View, _ name: String) {

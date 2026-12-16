@@ -163,6 +163,10 @@ struct ReaderView: View {
 
             AiPanelView()
 
+            // Page-gap double-click strips sit *below* the deck and the note
+            // panel so they never steal taps from real content.
+            PageGapToggleLayer(bridge: bridge)
+
             // Virtual study pages are rendered on top of their injected blank
             // pages (above the ink layer) so they are interactive and scroll
             // with the real PDF page flow.

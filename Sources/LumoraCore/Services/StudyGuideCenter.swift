@@ -178,6 +178,54 @@ public final class StudyGuideCenter: ObservableObject {
         advance(after: cardID)
     }
 
+    /// One button for the whole deck: grade every staged answer in one go
+    /// (the virtual pages show a single 提交 button instead of one per page).
+    /// Returns how many questions were submitted.
+    @discardableResult
+    public func submitAll() -> Int {
+        guard let url = pdfURL, var d = doc else { return 0 }
+        var submitted = 0
+        for i in d.cards.indices where d.cards[i].kind == .question {
+            guard d.cards[i].answer.state == .unanswered else { continue }
+            let a = d.cards[i].answer
+            let hasContent = a.selectedIndex != nil
+                || !a.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            guard hasContent else { continue }
+            d.cards[i].answer.state = .answered
+            submitted += 1
+        }
+        guard submitted > 0 else { return 0 }
+        d.updatedAt = Self.now()
+        doc = d
+        StudyGuideStore.save(d, forPDF: url)
+        ReaderState.shared.bumpDisplay()
+        return submitted
+    }
+
+    /// Questions that hold an answer the learner hasn't submitted yet — drives
+    /// the deck's single 提交 button.
+    public var stagedAnswerCount: Int {
+        guard let d = doc else { return 0 }
+        return d.cards.filter { c in
+            guard c.kind == .question, c.answer.state == .unanswered else { return false }
+            return c.answer.selectedIndex != nil
+                || !c.answer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }.count
+    }
+
+    /// Questions still waiting for an answer.
+    public var remainingQuestionCount: Int {
+        doc?.questionCards.filter { $0.answer.state == .unanswered }.count ?? 0
+    }
+
+    /// Test / preview hook: install a deck without any AI call or disk write.
+    public func installDeck(_ deck: StudyGuideDoc, pdfURL: URL?) {
+        self.pdfURL = pdfURL
+        doc = deck
+        status = deck.isMathBook ? .ready : .notMath
+        activeCardID = deck.cards.first?.id
+    }
+
     public func skip(cardID: String) {
         updateAnswer(cardID: cardID) { $0.state = .skipped }
         advance(after: cardID)

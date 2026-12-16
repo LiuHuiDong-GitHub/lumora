@@ -55,21 +55,31 @@ public struct ToolbarView: View {
     }
 
     @ViewBuilder private func toolButton(_ tool: ActiveTool) -> some View {
-        GlassCircleButton(symbol: tool.symbolName,
-                          active: reader.activeTool == tool,
-                          size: 32,
-                          help: "\(l10n.t(tool.label)) · \(l10n.t("Esc 键退出"))",
-                          tipId: "tool.\(tool.rawValue)") {
-            withAnimation(.snappy) { reader.tapTool(tool) }
-        }
-        .overlay(RightClickCatcher { openConfig(tool) })
-        .popover(isPresented: popoverBinding(for: tool), arrowEdge: .leading) {
-            configPanel(for: tool)
+        if tool.hasConfigPanel {
+            GlassCircleButton(symbol: tool.symbolName,
+                              active: reader.activeTool == tool,
+                              size: 32,
+                              help: "\(l10n.t(tool.label)) · \(l10n.t("Esc 键退出"))",
+                              tipId: "tool.\(tool.rawValue)") {
+                withAnimation(.snappy) { reader.tapTool(tool) }
+            }
+            .overlay(RightClickCatcher { openConfig(tool) })
+            .popover(isPresented: popoverBinding(for: tool), arrowEdge: .leading) {
+                configPanel(for: tool)
+            }
+        } else {
+            GlassCircleButton(symbol: tool.symbolName,
+                              active: reader.activeTool == tool,
+                              size: 32,
+                              help: "\(l10n.t(tool.label)) · \(l10n.t("Esc 键退出"))",
+                              tipId: "tool.\(tool.rawValue)") {
+                withAnimation(.snappy) { reader.tapTool(tool) }
+            }
         }
     }
 
     private func openConfig(_ tool: ActiveTool) {
-        guard tool != .none else { return }
+        guard tool.hasConfigPanel else { return }
         withAnimation(.snappy) { configTool = tool }
     }
 
@@ -124,18 +134,9 @@ public struct ToolbarView: View {
             .frame(width: 240)
 
         case .eraser:
-            VStack(alignment: .leading, spacing: 10) {
-                panelTitle(l10n.t("橡皮擦"))
-                Button {
-                    withAnimation(.snappy) { reader.collapseAllTools() }
-                    configTool = nil
-                } label: {
-                    Label(l10n.t("全部收起"), systemImage: "rectangle.compress.vertical")
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 12))
-            }
-            .padding(14)
+            // The eraser has no configuration; its old “全部收起” entry was
+            // removed, so this branch is never presented (`hasConfigPanel`).
+            EmptyView()
 
         case .none:
             EmptyView()

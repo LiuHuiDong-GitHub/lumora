@@ -395,19 +395,23 @@ public final class ReaderState {
         let cards = StudyGuideCenter.shared.doc?.cards ?? []
         let firstChapter = max(1, outline.first?.pageNumber ?? 1)
 
-        // Group cards into compact pages: preStudy → questions (3 per page) → report.
-        var groups: [[String]] = []
-        for c in cards where c.kind == .preStudy { groups.append([c.id]) }
+        // Group cards into *screens* only to size the deck: the virtual pages are
+        // injected as ONE tall page (preStudy + all questions + report) so the
+        // reader sees a single continuous sheet with no page gaps in between.
+        var screens: [[String]] = []
+        for c in cards where c.kind == .preStudy { screens.append([c.id]) }
         let questions = cards.filter { $0.kind == .question }
-        let perPage = 3
+        let perScreen = 3
         var qi = 0
         while qi < questions.count {
-            groups.append(questions[qi..<min(qi + perPage, questions.count)].map { $0.id })
-            qi += perPage
+            screens.append(questions[qi..<min(qi + perScreen, questions.count)].map { $0.id })
+            qi += perScreen
         }
-        for c in cards where c.kind == .report { groups.append([c.id]) }
+        for c in cards where c.kind == .report { screens.append([c.id]) }
 
-        if groups.isEmpty {
+        let allCardIDs = screens.flatMap { $0 }
+
+        if allCardIDs.isEmpty {
             virtualPages = []
             virtualInsertIndex = max(0, firstChapter - 1)
             displayDocument = original
@@ -422,27 +426,61 @@ public final class ReaderState {
         let size = original.page(at: contentPage)?.bounds(for: .mediaBox).size
             ?? original.page(at: 0)?.bounds(for: .mediaBox).size
             ?? CGSize(width: 612, height: 792)
-        virtualPageSize = size
+        // One tall page = the height of every screen stacked together.
+        // One tall page = everything stacked. The density rule (3 questions per
+        // screen) is the floor; a per-card height estimate adds slack so a deck
+        // with long prompts / many choices can never be clipped.
+        let screenCount = ReaderState.deckScreenCount(cards: cards,
+                                                      screens: screens.count,
+                                                      pageSize: size)
+        let deckSize = CGSize(width: size.width,
+                              height: size.height * CGFloat(screenCount))
+        virtualPageSize = deckSize
 
         let aug = PDFDocument()
         var di = 0
         for j in 0..<insertAt {
             if let p = original.page(at: j) { aug.insert(p, at: di); di += 1 }
         }
-        for _ in groups {
-            if let blank = ReaderState.makeBlankPage(size: size) { aug.insert(blank, at: di); di += 1 }
+        if let blank = ReaderState.makeBlankPage(size: deckSize) {
+            aug.insert(blank, at: di); di += 1
         }
         for j in insertAt..<original.pageCount {
             if let p = original.page(at: j) { aug.insert(p, at: di); di += 1 }
         }
         virtualInsertIndex = insertAt
-        virtualPages = groups
+        virtualPages = [allCardIDs]
         displayDocument = aug
     }
 
+    /// How many book-sized screens the deck's single long page should cover.
+    /// `densityScreens` comes from the 3-questions-per-screen packing rule; the
+    /// content estimate only ever *adds* screens, so nothing gets clipped.
+    static func deckScreenCount(cards: [StudyCard], screens densityScreens: Int,
+                                pageSize: CGSize) -> Int {
+        guard pageSize.height > 0 else { return max(1, densityScreens) }
+        // Header + submit row + inter-card spacing, plus a per-kind card height.
+        var height: CGFloat = 92 + 168
+        for (i, card) in cards.enumerated() {
+            if i > 0 { height += 38 }
+            switch card.kind {
+            case .preStudy, .report:
+                height += 380
+            case .question:
+                height += 232
+                if card.questionKind == .singleChoice, !card.choices.isEmpty {
+                    height += CGFloat(card.choices.count) * 52
+                } else {
+                    height += 196
+                }
+            }
+        }
+        let estimate = Int((height / pageSize.height).rounded(.up))
+        return max(1, max(densityScreens, estimate))
+    }
+
     /// A blank white page sized like the book's pages.
-    static func makeBlankPage(size: CGSize) -> PDFPage? {
-        let data = NSMutableData()
+    static func makeBlankPage(size: CGSize) -> PDFPage? {        let data = NSMutableData()
         guard let consumer = CGDataConsumer(data: data as CFMutableData) else { return nil }
         var box = CGRect(origin: .zero, size: size)
         guard let ctx = CGContext(consumer: consumer, mediaBox: &box, nil) else { return nil }
@@ -610,6 +648,22 @@ public final class ReaderState {
     }
 
     public func bumpDisplay() { displayTick &+= 1 }
+
+    // MARK: - Page gaps (double-click a gap to merge every page)
+
+    /// When true the PDF surface draws pages edge-to-edge (0 gap), so the whole
+    /// document reads as one continuous long sheet. Toggled by double-clicking
+    /// the gap between any two pages — and toggled back the same way.
+    public var pageGapsCollapsed = false
+
+    /// Gap between pages in points when gaps are visible (matches
+    /// `PDFKitSurface`'s page-break margins: 8 + 8).
+    public static let pageGapHeight: CGFloat = 16
+
+    public func togglePageGaps() {
+        pageGapsCollapsed.toggle()
+        bumpDisplay()
+    }
 
     public func updateZoomDisplay(_ scale: Double) { zoomScale = scale }
 
