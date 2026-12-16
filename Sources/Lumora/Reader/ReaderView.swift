@@ -24,6 +24,7 @@ struct ReaderView: View {
         GeometryReader { geo in
             VStack(spacing: 0) {
                 ReaderTopBar(leadingInset: 78)
+                    .zIndex(1)
 
                 HStack(spacing: 0) {
                     if reader.sidebarVisible {

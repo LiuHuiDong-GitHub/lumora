@@ -193,13 +193,47 @@ public struct AIMessage: Codable, Identifiable, Equatable {
     public var quoteText: String?
     /// Short label for the quoted content (e.g. “手写笔迹截选 · 第 3 页”).
     public var quoteLabel: String?
+    /// Structured references for each quoted item, so the panel can render
+    /// compact, clickable chips that jump back to the source page.
+    public var quoteRefs: [QuoteRef]?
     public init(id: String = UUID().uuidString, role: MessageRole, content: String,
                 timestamp: String, model: String? = nil,
                 contextType: String? = nil, contextId: String? = nil,
-                quoteText: String? = nil, quoteLabel: String? = nil) {
+                quoteText: String? = nil, quoteLabel: String? = nil,
+                quoteRefs: [QuoteRef]? = nil) {
         self.id = id; self.role = role; self.content = content; self.timestamp = timestamp
         self.model = model; self.contextType = contextType; self.contextId = contextId
         self.quoteText = quoteText; self.quoteLabel = quoteLabel
+        self.quoteRefs = quoteRefs
+    }
+}
+
+/// A single quoted reference attached to an AI message.
+public struct QuoteRef: Codable, Identifiable, Equatable {
+    public var id: String
+    public var label: String
+    public var page: Int
+    public init(id: String = UUID().uuidString, label: String, page: Int) {
+        self.id = id; self.label = label; self.page = page
+    }
+}
+
+/// Live (non-persisted) quoted ink attachment shown in the AI composer. Supports
+/// several consecutive citations; the image is an in-memory preview only.
+public struct QuotedInk: Identifiable, Equatable {
+    public var id: String
+    public var label: String
+    public var text: String?
+    public var pageNumber: Int
+    public var annotationId: String?
+    public var image: PlatformImage?
+    public init(id: String = UUID().uuidString, label: String, text: String? = nil,
+                pageNumber: Int, annotationId: String? = nil, image: PlatformImage? = nil) {
+        self.id = id; self.label = label; self.text = text
+        self.pageNumber = pageNumber; self.annotationId = annotationId; self.image = image
+    }
+    public static func == (lhs: QuotedInk, rhs: QuotedInk) -> Bool {
+        lhs.id == rhs.id && lhs.text == rhs.text
     }
 }
 
@@ -238,6 +272,25 @@ public enum OcrStatus: Equatable {
     case failed(String)
 }
 
+/// A normalized page region (0…1, top-left origin) locating an image/formula
+/// block on the page — the *index* stored at ingest, so we can re-render the
+/// original pixels only when GPT Vision is actually needed.
+public struct ChunkRegion: Codable, Equatable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x; self.y = y; self.width = width; self.height = height
+    }
+    public var clamped: ChunkRegion {
+        let cx = min(max(x, 0), 1), cy = min(max(y, 0), 1)
+        let cw = min(max(width, 0), 1 - cx), ch = min(max(height, 0), 1 - cy)
+        return ChunkRegion(x: cx, y: cy, width: cw, height: ch)
+    }
+    public var isUsable: Bool { width > 0.001 && height > 0.001 }
+}
+
 /// One retrievable unit of the book's content for RAG (a paragraph, an OCR'd
 /// figure caption, or a formula block), tagged with its page and section.
 public enum ChunkKind: String, Codable { case text, image, formula }
@@ -250,10 +303,73 @@ public struct PDFChunk: Codable, Identifiable, Equatable {
     public var kind: ChunkKind
     public var text: String
     public var createdAt: String
+    /// Page region for image/formula chunks (index only — pixels are rendered
+    /// on demand). `nil` for pure text chunks.
+    public var region: ChunkRegion?
+    /// Whether this visual chunk has been parsed by GPT Vision yet.
+    public var visionParsed: Bool?
+    /// GPT Vision output: OCR text + LaTeX + math-semantic description.
+    public var visionText: String?
+    /// Extracted LaTeX (subset of `visionText`) when it was a formula.
+    public var latex: String?
+
     public init(id: String = UUID().uuidString, pageNumber: Int, section: String,
-                kind: ChunkKind = .text, text: String, createdAt: String) {
+                kind: ChunkKind = .text, text: String, createdAt: String,
+                region: ChunkRegion? = nil, visionParsed: Bool? = nil,
+                visionText: String? = nil, latex: String? = nil) {
         self.id = id; self.pageNumber = pageNumber; self.section = section
         self.kind = kind; self.text = text; self.createdAt = createdAt
+        self.region = region; self.visionParsed = visionParsed
+        self.visionText = visionText; self.latex = latex
+    }
+
+    /// The text the model should see: vision output when parsed, else the
+    /// ingested text (a placeholder for un-parsed visuals).
+    public var effectiveText: String { visionText ?? text }
+    public var isVisual: Bool { kind == .image || kind == .formula }
+}
+
+/// Structured result of on-demand GPT Vision parsing of a figure/formula crop:
+/// OCR text + LaTeX + a short math-semantic description.
+public struct VisionResult: Codable, Equatable {
+    public var ocr: String
+    public var latex: String?
+    public var semantics: String
+    public var isFormula: Bool
+
+    public init(ocr: String, latex: String?, semantics: String, isFormula: Bool) {
+        self.ocr = ocr; self.latex = latex; self.semantics = semantics; self.isFormula = isFormula
+    }
+
+    /// The string stored on the chunk (what the model later reads as context).
+    public var storedText: String {
+        var parts: [String] = []
+        if isFormula { parts.append("〔公式〕") }
+        if let latex, !latex.isEmpty { parts.append("LaTeX: \(latex)") }
+        if !semantics.isEmpty { parts.append("语义: \(semantics)") }
+        if !ocr.isEmpty && ocr != semantics { parts.append("OCR: \(ocr)") }
+        return parts.isEmpty ? ocr : parts.joined(separator: " · ")
+    }
+
+    /// Parse the model's JSON reply tolerantly (fenced or embedded in text).
+    public static func parse(_ text: String) -> VisionResult? {
+        var s = text
+        if let start = s.firstIndex(of: "{"), let end = s.lastIndex(of: "}") {
+            s = String(s[start...end])
+        }
+        guard let data = s.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            // Fall back to treating the whole reply as OCR text.
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : VisionResult(ocr: trimmed, latex: nil,
+                                                        semantics: trimmed, isFormula: false)
+        }
+        let ocr = (obj["ocr"] as? String) ?? ""
+        let latex = obj["latex"] as? String
+        let semantics = (obj["semantics"] as? String) ?? (obj["description"] as? String) ?? ""
+        let isFormula = (obj["isFormula"] as? Bool) ?? (obj["formula"] as? Bool) ?? (latex?.isEmpty == false)
+        if ocr.isEmpty && latex?.isEmpty != false && semantics.isEmpty { return nil }
+        return VisionResult(ocr: ocr, latex: latex, semantics: semantics, isFormula: isFormula)
     }
 }
 

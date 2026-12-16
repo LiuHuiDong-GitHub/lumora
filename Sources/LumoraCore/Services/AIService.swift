@@ -281,6 +281,56 @@ public final class AIService {
         }
     }
 
+    // MARK: - Vision (on-demand formula/image parsing)
+
+    static let visionSystemPrompt = """
+    你是严谨的数学与教材版面解析助手，只输出 JSON，不要任何多余文字。
+    """
+
+    /// Parse an image region (a figure/formula crop) with GPT Vision into
+    /// structured math: OCR text + LaTeX + a short math-semantic description.
+    /// Called ONLY on demand (AI Q&A needing a block, or quoting an ink region).
+    public func visionParse(imageJPEG data: Data, instruction: String) async -> VisionResult? {
+        var provider = gpt
+        guard !provider.apiKey.isEmpty, let url = provider.endpoint() else { return nil }
+        provider.model = candidateModels().first ?? gpt.model
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 90
+        req.setValue("Bearer \(provider.apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        let b64 = data.base64EncodedString()
+        let body: [String: Any] = [
+            "model": provider.model,
+            "messages": [
+                ["role": "system", "content": Self.visionSystemPrompt],
+                ["role": "user", "content": [
+                    ["type": "text", "text": instruction],
+                    ["type": "image_url",
+                     "image_url": ["url": "data:image/jpeg;base64,\(b64)"]]
+                ]]
+            ],
+            "max_completion_tokens": 1024
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode) else { return nil }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let choices = json["choices"] as? [[String: Any]],
+                  let message = choices.first?["message"] as? [String: Any],
+                  let content = message["content"] as? String else { return nil }
+            return VisionResult.parse(content)
+        } catch {
+            FileHandle.standardError.write(Data("[Vision error] \(error.localizedDescription)\n".utf8))
+            return nil
+        }
+    }
+
     // MARK: Outline cleanup (DeepSeek)
 
     /// Ask DeepSeek to normalize raw OCR TOC entries into a **hierarchical**

@@ -39,7 +39,7 @@ public struct ReaderTopBar: View {
             }
             .padding(.leading, leadingInset)
         }
-        .frame(height: 24)   // 1/5 shorter than the previous 30pt bar
+        .frame(height: 30)
         .frame(maxWidth: .infinity)
         .background(.bar)
         .overlay(alignment: .bottom) {

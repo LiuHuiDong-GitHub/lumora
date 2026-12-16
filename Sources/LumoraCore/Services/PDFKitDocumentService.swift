@@ -284,13 +284,25 @@ public final class PDFKitDocumentService {
             let section = lastSection.isEmpty ? "第 \(i + 1) 页" : lastSection
 
             var text = page.string ?? ""
-            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               let cg = OCRTextService.render(page) {
+            let hasTextLayer = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if !hasTextLayer, let cg = OCRTextService.render(page) {
+                // Scanned page → reuse the same Vision OCR used for scanning-PDF
+                // text search so it stays searchable and RAG-retrievable.
                 text = OCRTextService.recognizeText(cg)
             }
             for para in Self.paragraphs(from: text) {
                 chunks.append(PDFChunk(pageNumber: i + 1, section: section,
                                        kind: .text, text: para, createdAt: now))
+            }
+
+            // Index embedded images/formulas by region ONLY (no pixels). GPT
+            // Vision parses them lazily when a query/quote actually needs them.
+            for region in imageRegions(for: page) {
+                chunks.append(PDFChunk(pageNumber: i + 1, section: section,
+                                       kind: .image,
+                                       text: "〔图片/公式区域 · 第 \(i + 1) 页（待按需解析）〕",
+                                       createdAt: now, region: region,
+                                       visionParsed: false))
             }
             onProgress(Double(i + 1) / Double(total))
         }
@@ -333,6 +345,139 @@ public final class PDFKitDocumentService {
         }
         flush()
         return out
+    }
+
+    // MARK: - Visual (image / formula) region index
+
+    /// Detect the on-page regions of embedded image XObjects (photos, scanned
+    /// figures and many rasterized formulas) by walking the PDF content stream.
+    /// Only the normalized rectangles are stored — never the pixels — so the
+    /// book index stays tiny; GPT Vision re-renders a region on demand.
+    public func imageRegions(for page: PDFPage) -> [ChunkRegion] {
+        guard let cgPage = page.pageRef,
+              let pageDict = cgPage.dictionary else { return [] }
+
+        var resources: CGPDFDictionaryRef? = nil
+        _ = CGPDFDictionaryGetDictionary(pageDict, "Resources", &resources)
+        var xobjects: CGPDFDictionaryRef? = nil
+        if let resources { _ = CGPDFDictionaryGetDictionary(resources, "XObject", &xobjects) }
+
+        let contentStream = CGPDFContentStreamCreateWithPage(cgPage)
+        defer { CGPDFContentStreamRelease(contentStream) }
+
+        let state = ImageScanState()
+        state.xobjects = xobjects
+        state.pageBox = page.bounds(for: .mediaBox)
+        let info = Unmanaged.passRetained(state).toOpaque()
+        defer { Unmanaged<ImageScanState>.fromOpaque(info).release() }
+
+        let table = CGPDFOperatorTableCreate()
+        guard let table else { return [] }
+        defer { CGPDFOperatorTableRelease(table) }
+
+        CGPDFOperatorTableSetCallback(table, "q") { _, info in
+            guard let info else { return }
+            let s = Unmanaged<ImageScanState>.fromOpaque(info).takeUnretainedValue()
+            s.stack.append(s.ctm)
+        }
+        CGPDFOperatorTableSetCallback(table, "Q") { _, info in
+            guard let info else { return }
+            let s = Unmanaged<ImageScanState>.fromOpaque(info).takeUnretainedValue()
+            s.ctm = s.stack.popLast() ?? .identity
+        }
+        CGPDFOperatorTableSetCallback(table, "cm") { scanner, info in
+            guard let info else { return }
+            let s = Unmanaged<ImageScanState>.fromOpaque(info).takeUnretainedValue()
+            // Pop order is f,e,d,c,b,a (top→bottom); build (a,b,c,d,e,f).
+            var nums: [CGFloat] = []
+            var n: CGFloat = 0
+            for _ in 0..<6 {
+                guard CGPDFScannerPopNumber(scanner, &n) else { break }
+                nums.append(n)
+            }
+            guard nums.count == 6 else { return }
+            let t = CGAffineTransform(a: nums[5], b: nums[4], c: nums[3],
+                                      d: nums[2], tx: nums[1], ty: nums[0])
+            s.ctm = s.ctm.concatenating(t)
+        }
+        CGPDFOperatorTableSetCallback(table, "Do") { scanner, info in
+            guard let info else { return }
+            let s = Unmanaged<ImageScanState>.fromOpaque(info).takeUnretainedValue()
+            var namePtr: UnsafePointer<CChar>?
+            guard CGPDFScannerPopName(scanner, &namePtr), let n2 = namePtr else { return }
+            let name = String(cString: n2)
+            guard s.isImageXObject(name) else { return }
+            // The image occupies the unit square in image space, mapped by CTM.
+            let unit = CGRect(x: 0, y: 0, width: 1, height: 1).applying(s.ctm)
+            if let region = s.normalizedRegion(for: unit) { s.regions.append(region) }
+        }
+
+        let scanner = CGPDFScannerCreate(contentStream, table, info)
+        defer { CGPDFScannerRelease(scanner) }
+        _ = CGPDFScannerScan(scanner)
+        return state.regions
+            .filter { ChunkRegion(x: $0.x, y: $0.y, width: $0.width, height: $0.height).isUsable }
+    }
+
+    /// Render a normalized region of a page for GPT Vision (on demand only).
+    public func renderRegionImage(pageNumber: Int, region: ChunkRegion,
+                                  maxWidth: CGFloat = 1400) -> PlatformImage? {
+        guard let doc = document, let page = doc.page(at: pageNumber - 1) else { return nil }
+        let bounds = page.bounds(for: .mediaBox)
+        guard bounds.width > 0 else { return nil }
+
+        let fullW: CGFloat = maxWidth
+        let fullH = fullW * bounds.height / bounds.width
+        let thumb = page.thumbnail(of: CGSize(width: fullW, height: fullH), for: .mediaBox)
+
+        #if canImport(AppKit)
+        var proposed = NSRect(origin: .zero, size: thumb.size)
+        guard let cg = thumb.cgImage(forProposedRect: &proposed, context: nil, hints: nil) else { return nil }
+        #elseif canImport(UIKit)
+        guard let cg = thumb.cgImage else { return nil }
+        #endif
+
+        let r = region.clamped
+        let rect = CGRect(x: CGFloat(r.x) * CGFloat(cg.width),
+                          y: CGFloat(r.y) * CGFloat(cg.height),
+                          width: CGFloat(r.width) * CGFloat(cg.width),
+                          height: CGFloat(r.height) * CGFloat(cg.height)).integral
+        guard rect.width >= 8, rect.height >= 8, let cropped = cg.cropping(to: rect) else { return nil }
+        #if canImport(AppKit)
+        return NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
+        #elseif canImport(UIKit)
+        return UIImage(cgImage: cropped)
+        #endif
+    }
+
+    /// Render a normalized region of a page and encode it as JPEG for GPT
+    /// Vision (on demand only). Returns nil when the region is too small.
+    public func regionImageJPEG(pageNumber: Int, region: ChunkRegion,
+                                maxWidth: CGFloat = 1400) -> Data? {
+        guard let doc = document, let page = doc.page(at: pageNumber - 1) else { return nil }
+        let bounds = page.bounds(for: .mediaBox)
+        guard bounds.width > 0 else { return nil }
+        let fullW: CGFloat = maxWidth
+        let fullH = fullW * bounds.height / bounds.width
+        let thumb = page.thumbnail(of: CGSize(width: fullW, height: fullH), for: .mediaBox)
+        #if canImport(AppKit)
+        var proposed = NSRect(origin: .zero, size: thumb.size)
+        guard let cg = thumb.cgImage(forProposedRect: &proposed, context: nil, hints: nil) else { return nil }
+        #elseif canImport(UIKit)
+        guard let cg = thumb.cgImage else { return nil }
+        #endif
+        let r = region.clamped
+        let rect = CGRect(x: CGFloat(r.x) * CGFloat(cg.width),
+                          y: CGFloat(r.y) * CGFloat(cg.height),
+                          width: CGFloat(r.width) * CGFloat(cg.width),
+                          height: CGFloat(r.height) * CGFloat(cg.height)).integral
+        guard rect.width >= 8, rect.height >= 8, let cropped = cg.cropping(to: rect) else { return nil }
+        #if canImport(AppKit)
+        let rep = NSBitmapImageRep(cgImage: cropped)
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+        #elseif canImport(UIKit)
+        return UIImage(cgImage: cropped).jpegData(compressionQuality: 0.85)
+        #endif
     }
 
     private static func cgColor(hex: String) -> CGColor {
@@ -383,5 +528,39 @@ public final class PDFKitDocumentService {
             let clean = snippet.isEmpty ? "第 \(pageNum) 页匹配到“\(query)”" : snippet
             return SearchResult(pageNumber: pageNum, snippet: clean)
         }
+    }
+}
+
+/// State carried through a `CGPDFScanner` content-stream walk to locate
+/// embedded image XObjects and convert them to normalized page rectangles.
+private final class ImageScanState {
+    var ctm: CGAffineTransform = .identity
+    var stack: [CGAffineTransform] = []
+    var regions: [ChunkRegion] = []
+    var xobjects: CGPDFDictionaryRef?
+    var pageBox: CGRect = .zero
+
+    func isImageXObject(_ name: String) -> Bool {
+        guard let xobjects else { return false }
+        var dict: CGPDFDictionaryRef? = nil
+        guard CGPDFDictionaryGetDictionary(xobjects, name, &dict), let dict else { return false }
+        var subtype: UnsafePointer<Int8>? = nil
+        guard CGPDFDictionaryGetName(dict, "Subtype", &subtype), let subtype else { return false }
+        return String(cString: subtype) == "Image"
+    }
+
+    /// Convert a PDF-space rect (bottom-left origin) to a top-left normalized
+    /// region, clipped to the page media box.
+    func normalizedRegion(for userRect: CGRect) -> ChunkRegion? {
+        let box = pageBox
+        guard box.width > 0, box.height > 0 else { return nil }
+        let clipped = userRect.intersection(box)
+        guard !clipped.isNull, clipped.width > 0, clipped.height > 0 else { return nil }
+        let x = (clipped.minX - box.minX) / box.width
+        let w = clipped.width / box.width
+        let topY = 1 - (clipped.maxY - box.minY) / box.height
+        let h = clipped.height / box.height
+        return ChunkRegion(x: Double(x), y: Double(topY),
+                           width: Double(w), height: Double(h)).clamped
     }
 }

@@ -19,6 +19,7 @@ struct LumoraApp: App {
         .defaultSize(width: 1200, height: 800)
         .commands {
             LumoraFileCommands()
+            LumoraEditCommands()
             LumoraSidebarCommands()
             LumoraToolCommands()
             LumoraSettingsCommands()
@@ -81,16 +82,28 @@ struct LumoraFileCommands: Commands {
 
             Divider()
             Button(l10n.t("打开示例文档")) { ReaderState.shared.loadSample() }
-                .keyboardShortcut("d", modifiers: [.command, .shift])
             Divider()
             Button(l10n.t("保存笔记文件…")) { AppController.shared.saveNotes() }
                 .keyboardShortcut("s", modifiers: [.command])
                 .disabled(!ReaderState.shared.isDirty && ReaderState.shared.notes.isEmpty)
             Button(l10n.t("载入笔记文件…")) { AppController.shared.loadNotes() }
-                .keyboardShortcut("l", modifiers: [.command])
+                .keyboardShortcut("o", modifiers: [.command, .shift])
             Divider()
             Button(l10n.t("关闭文档")) { ReaderState.shared.closeDocument() }
                 .keyboardShortcut("w", modifiers: [.command])
+        }
+    }
+}
+
+// MARK: - Edit menu (standard macOS shortcuts)
+
+struct LumoraEditCommands: Commands {
+    @ObservedObject private var l10n = L10n.shared
+
+    var body: some Commands {
+        CommandGroup(after: .pasteboard) {
+            Button(l10n.t("查找…")) { ReaderState.shared.openSearch() }
+                .keyboardShortcut("f", modifiers: [.command])
         }
     }
 }
@@ -130,15 +143,11 @@ struct LumoraToolCommands: Commands {
             Divider()
             Menu(l10n.t("标注工具")) {
                 Button(l10n.t("手写标注")) { ReaderState.shared.tapTool(.draw) }
-                    .keyboardShortcut("d", modifiers: [.command])
                 Button(l10n.t("添加文字")) { ReaderState.shared.tapTool(.text) }
-                    .keyboardShortcut("t", modifiers: [.command])
                 Button(l10n.t("橡皮擦")) { ReaderState.shared.tapTool(.eraser) }
-                    .keyboardShortcut("e", modifiers: [.command])
                 Divider()
                 Button(l10n.t("退出当前工具")) { ReaderState.shared.exitTool() }
                 Button(l10n.t("全部收起")) { ReaderState.shared.collapseAllTools() }
-                    .keyboardShortcut("h", modifiers: [.command, .shift])
             }
         }
     }

@@ -28,6 +28,16 @@ public final class ReaderState {
     public var theme: BackgroundTheme = .glass
     public var sidebarVisible = true
     public var sidebarTab: SidebarTab = .outline
+    public var searchFocusNonce: Int = 0
+
+    // MARK: Search
+    public func openSearch() {
+        searchFocusNonce += 1
+        searchScope = .allPages
+        searchText = ""
+        sidebarTab = .search
+        sidebarVisible = true
+    }
     /// The single zoom ratio shared by both the real PDF pages and the virtual
     /// study pages, so the two always scale in lockstep. A new document opens
     /// at this value.
@@ -85,9 +95,8 @@ public final class ReaderState {
     public var currentConversationID: String?
     public var isAiStreaming = false
     public var streamingMessageID: String?
-    public var quotedAnnotationText: String?
-    public var quotedAnnotationImage: PlatformImage?
-    public var quotedAnnotationLabel: String?
+    /// Consecutively-added quoted ink citations (live composer state).
+    public var quotedInks: [QuotedInk] = []
     public var isRecording = false
 
     // MARK: Persistence
@@ -143,7 +152,7 @@ public final class ReaderState {
         ragTask?.cancel(); ragTask = nil
         aiPanelMode = .collapsed
         conversations = []; currentConversationID = nil
-        quotedAnnotationText = nil
+        quotedInks = []
         SpeechService.shared.stop()
         ThumbnailProvider.shared.clear()
         StudyGuideCenter.shared.documentClosed()
@@ -405,7 +414,13 @@ public final class ReaderState {
             return
         }
         let insertAt = max(0, min(firstChapter - 1, original.pageCount))
-        let size = original.page(at: max(0, insertAt - 1))?.bounds(for: .mediaBox).size
+        // Use the first *content* page's size (the chapter page) so the injected
+        // blank page matches the book's real page width. If it were wider, PDFKit
+        // would fit-to-width the blank page and the virtual page would appear
+        // larger than the surrounding PDF pages.
+        let contentPage = min(insertAt, max(0, original.pageCount - 1))
+        let size = original.page(at: contentPage)?.bounds(for: .mediaBox).size
+            ?? original.page(at: 0)?.bounds(for: .mediaBox).size
             ?? CGSize(width: 612, height: 792)
         virtualPageSize = size
 
@@ -696,7 +711,10 @@ public final class ReaderState {
         guard !terms.isEmpty, !chunks.isEmpty else { return [] }
         var scored: [(chunk: PDFChunk, score: Int)] = []
         for chunk in chunks {
-            let lower = chunk.text.lowercased()
+            // Un-parsed visuals only hold a placeholder — skip until GPT Vision
+            // has actually read them (on demand).
+            if chunk.isVisual, chunk.visionParsed != true { continue }
+            let lower = chunk.effectiveText.lowercased()
             var score = 0
             for t in terms where lower.contains(t) { score += 1 }
             if score > 0 { scored.append((chunk, score)) }
@@ -724,6 +742,64 @@ public final class ReaderState {
         return Array(terms.filter { $0.count >= 2 })
     }
 
+    // MARK: - On-demand GPT Vision parsing (images / formulas)
+
+    static let visionInstruction = """
+    识别这张教材截图中是数学公式还是普通图片。
+    - 若为公式：请给出 LaTeX，并简述其数学语义（变量、运算或考查点）。
+    - 若为图片（图/表）：简述图意与关键信息。
+    只输出 JSON：{"ocr":"图中文字","latex":"LaTeX（无则空串）","semantics":"简要语义/图意","isFormula":true/false}
+    """
+
+    /// Parse up to `limit` un-parsed visual (image/formula) chunks on `page` with
+    /// GPT Vision, storing the structured result and persisting it into the
+    /// `.lumora` file. This is the ONLY place vision is invoked at query time.
+    public func visionParseVisuals(on page: Int, limit: Int = 3) {
+        guard let service = pdfService else { return }
+        let targets = pdfChunks
+            .filter { $0.isVisual && $0.visionParsed != true && $0.pageNumber == page }
+            .prefix(limit)
+        for chunk in targets {
+            guard let region = chunk.region,
+                  let jpeg = service.regionImageJPEG(pageNumber: chunk.pageNumber, region: region)
+            else { continue }
+            let id = chunk.id
+            Task.detached(priority: .utility) {
+                guard let result = await AIService.shared.visionParse(
+                    imageJPEG: jpeg, instruction: ReaderState.visionInstruction) else { return }
+                await MainActor.run {
+                    let s = ReaderState.shared
+                    guard let idx = s.pdfChunks.firstIndex(where: { $0.id == id }) else { return }
+                    s.pdfChunks[idx].kind = result.isFormula ? .formula : .image
+                    s.pdfChunks[idx].latex = result.latex
+                    s.pdfChunks[idx].visionText = result.storedText
+                    s.pdfChunks[idx].visionParsed = true
+                    s.isDirty = true
+                    _ = s.saveNotesToDisk()   // persist the parsed visual into .lumora
+                }
+            }
+        }
+    }
+
+    /// Normalized page region covered by an ink annotation (padded a little), so
+    /// it can be sent to GPT Vision when the user quotes that block.
+    static func normalizedRegion(for annotation: Annotation) -> ChunkRegion? {
+        var minX = 1.0, minY = 1.0, maxX = 0.0, maxY = 0.0
+        for stroke in annotation.strokes {
+            for p in stroke.points {
+                minX = min(minX, p.x); maxX = max(maxX, p.x)
+                minY = min(minY, p.y); maxY = max(maxY, p.y)
+            }
+        }
+        minX = min(minX, annotation.anchor.x); maxX = max(maxX, annotation.anchor.x)
+        minY = min(minY, annotation.anchor.y); maxY = max(maxY, annotation.anchor.y)
+        let pad = 0.02
+        let region = ChunkRegion(x: max(0, minX - pad), y: max(0, minY - pad),
+                                 width: min(1, maxX + pad) - max(0, minX - pad),
+                                 height: min(1, maxY + pad) - max(0, minY - pad)).clamped
+        return region.isUsable ? region : nil
+    }
+
     // MARK: - AI
 
     public func currentConversation() -> AIConversation? {
@@ -738,7 +814,7 @@ public final class ReaderState {
         if let id = currentConversationID,
            let conv = conversations.first(where: { $0.id == id }),
            conv.messages.isEmpty {
-            clearQuote()
+            clearQuotes()
             return
         }
         let now = ISO8601DateFormatter().string(from: Date())
@@ -747,7 +823,7 @@ public final class ReaderState {
         conversations.append(conv)
         currentConversationID = conv.id
         aiPanelMode = .bottom
-        clearQuote()
+        clearQuotes()
     }
 
     /// Select an earlier conversation from the history.
@@ -756,45 +832,64 @@ public final class ReaderState {
         aiPanelMode = .bottom
     }
 
-    /// Begin a quote-based question from an ink annotation: capture the whole
-    /// page as a screenshot with the user's ink strokes drawn on top, OCR it so
-    /// the real text lands in the AI context, and open the composer with the
-    /// ink chip. Even a single drawn line triggers a full-page quote.
+    /// Append a quote from an ink annotation (supports several consecutively):
+    /// capture the page with the user's ink drawn on top, OCR it so the real
+    /// text lands in the AI context, and open the composer with a compact chip.
+    /// Re-quoting the same annotation is a no-op.
     public func quoteAnnotation(_ annotation: Annotation) {
         selectedAnnotationID = nil
         aiPanelMode = .input
-        quotedAnnotationLabel = "手写笔迹截选 · 第 \(annotation.pageNumber) 页"
+        if let aid = quotedInks.first(where: { $0.annotationId == annotation.id }) {
+            // Already quoted — just make sure it is visible.
+            _ = aid
+            return
+        }
 
         let page = annotation.pageNumber
         let strokes = annotation.strokes
-        let inkDesc = Self.inkDescription(strokes)
 
         // Text annotation carries its text directly; ink annotations fall back
         // to the page text layer, then the cached whole-page OCR.
+        var initialText: String?
         if annotation.kind == .text,
            let t = annotation.text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
-            quotedAnnotationText = Self.quoteText(page: page, strokes: strokes, ocr: t)
+            initialText = Self.quoteText(page: page, strokes: strokes, ocr: t)
         } else if let layer = pdfService?.textUnderAnnotation(annotation),
                   !layer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            quotedAnnotationText = Self.quoteText(page: page, strokes: strokes, ocr: layer)
+            initialText = Self.quoteText(page: page, strokes: strokes, ocr: layer)
         } else if let cached = ocrTextByPage[page],
                   !cached.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            quotedAnnotationText = Self.quoteText(page: page, strokes: strokes, ocr: cached)
-        } else {
-            quotedAnnotationText = nil   // filled by background OCR below
+            initialText = Self.quoteText(page: page, strokes: strokes, ocr: cached)
         }
 
+        let ink = QuotedInk(label: "手写笔迹截选 · 第 \(page) 页",
+                            text: initialText, pageNumber: page,
+                            annotationId: annotation.id, image: nil)
+        quotedInks.append(ink)
+        let quoteID = ink.id
+
         guard let service = pdfService else { return }
+        let region = Self.normalizedRegion(for: annotation)
         Task.detached(priority: .userInitiated) {
-            // Whole-page screenshot with ink strokes drawn on top.
             let img = service.fullPageImageWithInk(pageNumber: page, strokes: strokes, maxWidth: 1400)
-            // OCR the page image so scanned pages / figures also yield real text.
             let ocrText = img.flatMap { service.ocrImage($0) }?.trimmingCharacters(in: .whitespacesAndNewlines)
+            // GPT Vision (on demand): read the quoted block so a formula becomes
+            // structured LaTeX + math semantics instead of raw marks.
+            var visionText: String?
+            if let region, let jpeg = service.regionImageJPEG(pageNumber: page, region: region) {
+                visionText = await AIService.shared.visionParse(
+                    imageJPEG: jpeg, instruction: ReaderState.visionInstruction)?.storedText
+            }
             await MainActor.run {
                 let s = ReaderState.shared
-                s.quotedAnnotationImage = img
-                if s.quotedAnnotationText == nil, let ocrText, !ocrText.isEmpty {
-                    s.quotedAnnotationText = Self.quoteText(page: page, strokes: strokes, ocr: ocrText)
+                guard let i = s.quotedInks.firstIndex(where: { $0.id == quoteID }) else { return }
+                s.quotedInks[i].image = img
+                if let visionText, !visionText.isEmpty {
+                    let base = s.quotedInks[i].text
+                        ?? Self.quoteText(page: page, strokes: strokes, ocr: "")
+                    s.quotedInks[i].text = base + "\n" + visionText
+                } else if s.quotedInks[i].text == nil, let ocrText, !ocrText.isEmpty {
+                    s.quotedInks[i].text = Self.quoteText(page: page, strokes: strokes, ocr: ocrText)
                 }
                 s.aiPanelMode = .input
             }
@@ -821,16 +916,32 @@ public final class ReaderState {
         return "(\(names)手写笔迹 \(strokes.count) 条线)"
     }
 
-    public func clearQuote() {
-        quotedAnnotationImage = nil
-        quotedAnnotationLabel = nil
-        quotedAnnotationText = nil
+    public func removeQuote(id: String) {
+        quotedInks.removeAll { $0.id == id }
     }
 
-    public func sendAiMessage(_ text: String, context: String? = nil, quoteLabel: String? = nil) {
+    public func clearQuotes() {
+        quotedInks = []
+    }
+
+    public func sendAiMessage(_ text: String, context: String? = nil,
+                              quoteLabel: String? = nil, quotes: [QuotedInk] = []) {
         var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let quote = context?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasQuote = !(quote ?? "").isEmpty || quoteLabel != nil
+
+        // Aggregate all consecutive quotes into one context block.
+        let perQuote = quotes.compactMap { q -> String? in
+            let t = q.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let t, !t.isEmpty { return "【\(q.label)】\n\(t)" }
+            return nil
+        }
+        let aggregated = perQuote.joined(separator: "\n\n")
+        let effectiveContext = quotes.isEmpty ? context : (aggregated.isEmpty ? nil : aggregated)
+        let effectiveLabel = quotes.isEmpty
+            ? quoteLabel
+            : (quotes.count == 1 ? quotes[0].label : "引用笔迹 · \(quotes.count) 处")
+        let quote = effectiveContext?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let hasQuote = !(quote ?? "").isEmpty || effectiveLabel != nil || !quotes.isEmpty
         // A quote alone is enough to ask — fall back to a sensible prompt when
         // the user didn't type anything.
         if trimmed.isEmpty {
@@ -854,11 +965,16 @@ public final class ReaderState {
             conversations[idx].title = String(trimmed.prefix(24))
         }
 
+        let refs: [QuoteRef]? = quotes.isEmpty
+            ? nil
+            : quotes.map { QuoteRef(id: $0.id, label: $0.label, page: $0.pageNumber) }
+
         conversations[idx].messages.append(
             AIMessage(role: .user, content: trimmed, timestamp: now,
                       contextType: hasQuote ? "annotation" : nil,
                       quoteText: (quote?.isEmpty == false) ? quote : nil,
-                      quoteLabel: quoteLabel))
+                      quoteLabel: effectiveLabel,
+                      quoteRefs: refs))
 
         // Insert an empty assistant message immediately and stream tokens into it,
         // so text appears progressively (like ChatGPT) instead of after a long wait.
@@ -871,9 +987,13 @@ public final class ReaderState {
 
         // The real quoted content (falling back to the label) is sent to the LLM.
         let aiContext: String? = (quote?.isEmpty == false) ? quote : quoteLabel
+        // On-demand: read any image/formula blocks on the current page with GPT
+        // Vision so figures become retrievable context (fire-and-forget; parsed
+        // results persist into .lumora and feed subsequent questions).
+        visionParseVisuals(on: currentPage)
         // Pull the most relevant book passages (RAG) to ground the answer.
         let ragSnippets = ragSearch(trimmed, limit: 5)
-            .map { "【\($0.section) · 第 \($0.pageNumber) 页】\($0.text)" }
+            .map { "【\($0.section) · 第 \($0.pageNumber) 页】\($0.effectiveText)" }
         let stream = AIService.shared.streamReply(to: trimmed, context: aiContext,
                                                   ragSnippets: ragSnippets)
 

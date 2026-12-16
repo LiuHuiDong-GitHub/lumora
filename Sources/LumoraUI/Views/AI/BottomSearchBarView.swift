@@ -8,6 +8,8 @@ public struct BottomSearchBarView: View {
     @ObservedObject private var l10n = L10n.shared
     @FocusState private var focused: Bool
     @State private var text = ""
+    /// Ink image preview popover for a quoted citation.
+    @State private var previewInk: QuotedInk?
 
     public init() {}
 
@@ -93,31 +95,17 @@ public struct BottomSearchBarView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let image = reader.quotedAnnotationImage {
-                // ChatGPT-style small quote chip with the cropped ink region.
-                HStack(spacing: 8) {
-                    Image(platform: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: 52, height: 40)
-                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.10)))
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(l10n.t("引用笔迹")).font(.system(size: 11, weight: .semibold))
-                        Text(reader.quotedAnnotationLabel ?? "")
-                            .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+            // Consecutive quote chips flow inline (compact — never one full row
+            // per citation). Tap the thumbnail to preview, the label to jump.
+            if !reader.quotedInks.isEmpty {
+                FlowLayout(spacing: 8) {
+                    ForEach(reader.quotedInks) { ink in
+                        QuoteChip(ink: ink,
+                                  onRemove: { reader.removeQuote(id: ink.id) },
+                                  onTapImage: { previewInk = ink },
+                                  onTapLabel: { reader.navigate(to: ink.pageNumber) })
                     }
-                    Spacer(minLength: 0)
-                    Button { reader.clearQuote() } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
                 }
-                .padding(6)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             TextField(l10n.t("输入问题；按住空格可持续录音…"), text: $text, axis: .vertical)
@@ -165,14 +153,13 @@ public struct BottomSearchBarView: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.primary.opacity(0.07)))
         .shadow(color: .black.opacity(0.20), radius: 26, y: 10)
+        .popover(item: $previewInk) { ink in
+            InkQuotePreview(ink: ink)
+        }
     }
 
-    /// There is an active quote (ink crop and/or its captured content).
-    private var hasQuote: Bool {
-        reader.quotedAnnotationLabel != nil
-            || reader.quotedAnnotationImage != nil
-            || !(reader.quotedAnnotationText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
+    /// There is at least one active quote (ink crop and/or captured content).
+    private var hasQuote: Bool { !reader.quotedInks.isEmpty }
 
     private var canSend: Bool {
         !text.trimmingCharacters(in: .whitespaces).isEmpty || hasQuote
@@ -180,21 +167,112 @@ public struct BottomSearchBarView: View {
 
     private func send() {
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let quoteText = reader.quotedAnnotationText?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let quote = hasQuote
-        guard !q.isEmpty || quote else { return }
+        let quotes = reader.quotedInks
+        guard !q.isEmpty || !quotes.isEmpty else { return }
         SpeechService.shared.stop()
-        // Prefer the real quoted content; fall back to its label so the model at
-        // least knows what was referenced.
-        let context = quote
-            ? ((quoteText?.isEmpty == false) ? quoteText : reader.quotedAnnotationLabel)
-            : nil
-        reader.sendAiMessage(q,
-                             context: context,
-                             quoteLabel: quote ? reader.quotedAnnotationLabel : nil)
-        reader.clearQuote()
+        reader.sendAiMessage(q, quotes: quotes)
+        reader.clearQuotes()
         text = ""
         focused = false
         reader.aiPanelMode = .bottom
+    }
+}
+
+/// Compact inline citation chip: small ink thumbnail + short label + remove.
+/// Tapping the thumbnail shows a preview; tapping the label jumps to the page.
+private struct QuoteChip: View {
+    @Environment(ReaderState.self) private var reader
+    @ObservedObject private var l10n = L10n.shared
+    let ink: QuotedInk
+    let onRemove: () -> Void
+    let onTapImage: () -> Void
+    let onTapLabel: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: onTapImage) {
+                if let image = ink.image {
+                    Image(platform: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 30, height: 24)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.12)))
+                } else {
+                    Image(systemName: "scribble.variable")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 30, height: 24)
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+            }
+            .buttonStyle(.plain)
+            .help(l10n.t("查看引用笔迹"))
+
+            Button(action: onTapLabel) {
+                Text(ink.label)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .buttonStyle(.plain)
+            .help(l10n.t("跳到该页"))
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(l10n.t("移除引用"))
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(Color.primary.opacity(0.06), in: Capsule())
+    }
+}
+
+/// Popover preview shown when tapping a quoted-ink chip's thumbnail.
+private struct InkQuotePreview: View {
+    @Environment(ReaderState.self) private var reader
+    @ObservedObject private var l10n = L10n.shared
+    @Environment(\.dismiss) private var dismiss
+    let ink: QuotedInk
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(ink.label)
+                .font(.system(size: 12, weight: .semibold))
+            if let image = ink.image {
+                Image(platform: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: 420, maxHeight: 320)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.10)))
+            } else {
+                Text(l10n.t("预览生成中…"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Button {
+                    reader.navigate(to: ink.pageNumber)
+                    dismiss()
+                } label: {
+                    Label(l10n.t("跳到该页"), systemImage: "arrow.right.doc")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                if let text = ink.text, !text.isEmpty {
+                    Text("\(text.count) 字")
+                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .padding(14)
     }
 }

@@ -22,6 +22,7 @@ struct SearchListView: View {
                     .font(Lumora.Typo.body)
                     .focused($focused)
                     .onSubmit { reader.runSearch() }
+                    .onChange(of: reader.searchFocusNonce) { _, _ in focused = true }
                 if !reader.searchText.isEmpty {
                     Button { reader.searchText = ""; reader.searchResults = [] } label: {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)

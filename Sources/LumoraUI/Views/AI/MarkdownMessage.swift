@@ -12,6 +12,7 @@ import UIKit
 /// message is still streaming we render fast plain text (no re-parse per token).
 struct MarkdownMessageRow: View {
     @Environment(ReaderState.self) private var reader
+    @ObservedObject private var l10n = L10n.shared
     let message: AIMessage
 
     private var isStreamingThis: Bool { reader.streamingMessageID == message.id }
@@ -21,26 +22,53 @@ struct MarkdownMessageRow: View {
     }
 
     /// The quoted content the user referenced when asking, shown above their
-    /// message so the panel visibly carries the citation into the answer.
+    /// message as compact clickable chips (tap to jump back to the source page).
     private var userQuote: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 5) {
-                Image(systemName: "quote.opening").font(.system(size: 9, weight: .semibold))
-                Text(message.quoteLabel ?? "引用内容")
-                    .font(.system(size: 10, weight: .semibold))
+        VStack(alignment: .leading, spacing: 5) {
+            if let refs = message.quoteRefs, !refs.isEmpty {
+                FlowLayout(spacing: 6) {
+                    ForEach(refs) { ref in
+                        Button {
+                            reader.navigate(to: ref.page)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "quote.opening")
+                                    .font(.system(size: 8, weight: .semibold))
+                                Text(ref.label)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .lineLimit(1)
+                                Text("\(l10n.t("第")) \(ref.page) \(l10n.t("页"))")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.accentColor.opacity(0.10), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help(l10n.t("跳到该页查看引用"))
+                    }
+                }
+            } else {
+                HStack(spacing: 5) {
+                    Image(systemName: "quote.opening").font(.system(size: 9, weight: .semibold))
+                    Text(message.quoteLabel ?? l10n.t("引用内容"))
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundStyle(.secondary)
             }
-            .foregroundStyle(.secondary)
             if let text = message.quoteText, !text.isEmpty {
                 Text(inline(text))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                    .lineLimit(4)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
                     .textSelection(.enabled)
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .frame(maxWidth: 260, alignment: .leading)
+        .frame(maxWidth: 300, alignment: .leading)
         .background(Color.primary.opacity(0.04),
                     in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
