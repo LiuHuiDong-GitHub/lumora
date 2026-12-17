@@ -64,7 +64,6 @@ struct PDFKitSurface: NSViewRepresentable {
         let pdfView = ZoomScrollPDFView(frame: .zero)
         pdfView.displayMode = .singlePageContinuous
         pdfView.displayDirection = .vertical
-        applyPageGaps(to: pdfView, collapsed: reader.pageGapsCollapsed)
         // We manage the scale explicitly so a freshly opened PDF always starts
         // at 100% instead of PDFKit's fit-to-width auto-scale.
         pdfView.autoScales = false
@@ -75,6 +74,7 @@ struct PDFKitSurface: NSViewRepresentable {
             pdfView.scaleFactor = CGFloat(ReaderState.defaultZoomScale)
         }
         bridge.pdfView = pdfView
+        bridge.setPageGaps(collapsed: reader.pageGapsCollapsed, animated: false)
         pdfView.onDropFile = { url in
             Task { @MainActor in reader.open(url: url) }
         }
@@ -118,9 +118,9 @@ struct PDFKitSurface: NSViewRepresentable {
         // Merge / restore page gaps when the user double-clicks a gap. PDFKit
         // re-lays out the pages, then the overlay is nudged so ink and virtual
         // pages follow the new geometry.
-        if context.coordinator.lastGapCollapsed != reader.pageGapsCollapsed {
-            context.coordinator.lastGapCollapsed = reader.pageGapsCollapsed
-            applyPageGaps(to: pdfView, collapsed: reader.pageGapsCollapsed)
+        if bridge.appliedGapCollapsed != reader.pageGapsCollapsed {
+            // 用户双击页间隙切换了合并状态：锚定当前阅读位置地重排。
+            bridge.setPageGaps(collapsed: reader.pageGapsCollapsed, animated: false)
             DispatchQueue.main.async {
                 pdfView.layoutDocumentView()
                 reader.bumpDisplay()
@@ -167,8 +167,6 @@ struct PDFKitSurface: NSViewRepresentable {
         // notifications and can recursively lock CoreGraphics).
         var lastSetDocument: PDFDocument?
         var lastNavID: UUID?
-        /// Last applied page-gap state (false = gaps visible).
-        var lastGapCollapsed: Bool?
         private var observingScroll = false
         init(reader: ReaderState, bridge: PDFSurfaceBridge) {
             self.reader = reader
@@ -188,6 +186,9 @@ struct PDFKitSurface: NSViewRepresentable {
         }
 
         @objc func didChangePage() {
+            // 合并 / 恢复页间隙时会重排并归位滚动，期间收到的翻页通知不是
+            // 用户翻页——否则页码会被带跑，看起来像「跳到别的页」。
+            guard !bridge.isAdjustingScroll else { return }
             guard let pdfView, let doc = pdfView.document,
                   let page = pdfView.currentPage else { return }
             reader.syncDisplayPage(doc.index(for: page))

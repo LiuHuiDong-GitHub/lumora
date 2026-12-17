@@ -91,10 +91,8 @@ public struct WriteNotesSheet: View {
     }
 
     private var textEditor: some View {
-        TextEditor(text: $text)
-            .font(.system(size: 14))
-            .scrollContentBackground(.hidden)
-            .padding(12)
+        // 与手稿面板同一套文本编辑区：滚动时右侧即时出现进度条，停下自动隐藏。
+        ScrollableTextEditor(text: $text, fontSize: 14, insets: 12)
             .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.09)))
@@ -173,8 +171,8 @@ public struct WriteNotesSheet: View {
                             }
                         }
                         if images.isEmpty {
-                            ContentUnavailableView(l10n.t("添加手稿图片"), systemImage: "photo.on.rectangle.angled",
-                                                   description: Text(l10n.t("按顺序添加的图片会显示在图库中")))
+                            ContentUnavailableView(l10n.t("添加纸稿照片"), systemImage: "photo.on.rectangle.angled",
+                                                   description: Text(l10n.t("按顺序添加的纸稿照片会显示在图库中")))
                         }
                     }
                     .padding(10)

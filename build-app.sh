@@ -91,6 +91,8 @@ cat > "$CONTENTS/Info.plist" <<PLIST
         <string>_lumora-ink-v1._tcp</string>
         <string>_lumora-ink-v1._udp</string>
     </array>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>Lumora 需要访问照片，以便把纸稿照片加进笔记图库。</string>
     <key>NSCameraUsageDescription</key>
     <string>Lumora 需要使用相机，以便通过 iPhone 或 iPad 的连续互通拍照 / 扫描文档。</string>
     <key>NSSpeechRecognitionUsageDescription</key>

@@ -202,14 +202,16 @@ struct ReaderView: View {
         if let selection = reader.textSelection, let anchor = selection.anchor,
            reader.notePanel == nil, reader.aiPanelMode == .collapsed {
             GeometryReader { area in
-                let barSize = CGSize(width: 232, height: 34)
+                let barSize = CGSize(width: 176, height: 26)
                 let above = anchor.minY - barSize.height - 8
                 let y = above >= 8 ? above : min(anchor.maxY + 8, area.size.height - barSize.height - 8)
                 let x = min(max(anchor.midX, barSize.width / 2 + 8),
                             area.size.width - barSize.width / 2 - 8)
                 SelectionQuickActionsBar(
                     onAskGPT: {
-                        reader.quoteTextSelection(page: selection.page, text: selection.text)
+                        reader.quoteTextSelection(page: selection.page,
+                                                  text: selection.text,
+                                                  rects: selection.normalizedRects)
                         bridge.clearVisualSelection()
                     },
                     onWriteNotes: {

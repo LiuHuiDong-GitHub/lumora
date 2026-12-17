@@ -51,8 +51,9 @@ public struct NotePanelView: View {
 
     /// 从 iPhone / iPad 连续互通速绘拿到的底图（铺在手稿最下面）。
     @State private var inkBackdrop: Data?
-    /// 「在 iPad / iPhone 上手写」往返：画布送进系统「标记」，写完保存后收回来。
-    @StateObject private var markup = MarkupRoundTrip()
+    /// 「连接 iPad / iPhone 写稿」往返：稿纸送进系统「标记」，写完保存后收回来。
+    /// 用共享实例，因为面板在「标记」期间会收起，回传不能依赖本视图还活着。
+    @ObservedObject private var markup = MarkupRoundTrip.shared
     /// 手稿画布当前的点尺寸（渲染快照要用）。
     @State private var canvasSize: CGSize = .zero
     /// 鼠标停在手稿区时才露出底部居中的「连接画笔设备」按钮。
@@ -95,6 +96,10 @@ public struct NotePanelView: View {
                     }
                     .onChange(of: text) { _, _ in scheduleSave() }
                     .onChange(of: images) { _, _ in flush() }
+                    // 选完照片必须真的读进来 —— 之前漏了这一跳，所以「稿图」加不进图片。
+                    .onChange(of: selectedImageItems) { _, items in
+                        Task { await loadSelectedImages(items) }
+                    }
                     .onChange(of: reader.notePanel) { _, _ in
                         // Another page/annotation asked for the panel: save the
                         // current draft first, then load the new note.
@@ -148,7 +153,7 @@ public struct NotePanelView: View {
                 }
             }
         }
-        .padding(14)
+        .padding(.top, 14)          // 左右与底部留白归零：内容贴着面板边缘
         .background(panelBackground.allowsHitTesting(false))
         .overlay(panelBorder.allowsHitTesting(false))
         .overlay(alignment: .top) { dragHandle }
@@ -172,10 +177,8 @@ public struct NotePanelView: View {
     }
 
     private var textEditor: some View {
-        TextEditor(text: $text)
-            .font(.system(size: 14))
-            .scrollContentBackground(.hidden)
-            .padding(12)
+        // 换成 AppKit 文本视图：长文滚动时右侧即时出现进度条，停下自动隐藏。
+        ScrollableTextEditor(text: $text, fontSize: 14, insets: 12)
             .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.09)))
@@ -183,11 +186,14 @@ public struct NotePanelView: View {
 
     private var handwritingCanvas: some View {
         VStack(spacing: 8) {
-            HStack {
-                Image(systemName: "applepencil.gen2").foregroundStyle(.secondary)
-                Text(l10n.t("画布提示"))
+            // 「稿纸」在左，「清空 / 底色」在右，画笔入口固定在两者正中间，
+            // 常驻显示（不再靠鼠标悬浮才出现）。
+            HStack(spacing: 8) {
+                Text(l10n.t("稿纸"))
                     .font(.system(size: 11)).foregroundStyle(.secondary)
-                Spacer()
+                Spacer(minLength: 4)
+                markupButton
+                Spacer(minLength: 4)
                 Button(l10n.t("清空")) {
                     savedStrokes = []
                     currentStroke = []
@@ -225,32 +231,6 @@ public struct NotePanelView: View {
                 .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(Color.primary.opacity(0.09)))
-                // 悬停手稿时，底部居中露出画笔入口（与 macOS 图片编辑器一致）。
-                .overlay(alignment: .bottom) {
-                    if markup.isBusy {
-                        markupStatusPill
-                            .padding(.bottom, 10)
-                    } else if hoveringCanvas || pretendHoveringCanvas {
-                        VStack(spacing: 5) {
-                            markupButton
-                            PencilDeviceButton { data in
-                                // 速绘到手 → 铺进手稿并立刻保存到 .lumora。
-                                inkBackdrop = data
-                                flush()
-                            }
-                        }
-                        .padding(.bottom, 10)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
-                    }
-                }
-                .overlay(alignment: .top) {
-                    if case .failed(let message) = markup.phase {
-                        markupFailureBanner(message)
-                    }
-                }
-                .onHover { inside in
-                    withAnimation(.easeInOut(duration: 0.16)) { hoveringCanvas = inside }
-                }
                 .onAppear { canvasSize = geo.size }
                 .onChange(of: geo.size) { _, size in canvasSize = size }
             }
@@ -266,82 +246,41 @@ public struct NotePanelView: View {
             HStack(spacing: 6) {
                 Image(systemName: "pencil.tip.crop.circle")
                     .font(.system(size: 11, weight: .semibold))
-                Text(l10n.t("在 iPad / iPhone 上手写"))
+                Text(l10n.t("连接 iPad / iPhone 写稿"))
                     .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
             }
             .foregroundStyle(.primary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
             .background(.regularMaterial, in: Capsule())
             .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.45)))
-            .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+            .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .help(l10n.t("把这张手稿交给系统「标记」打开；iPad / iPhone 连上后用 Apple Pencil 接着写，写完保存会自动回到这里"))
-    }
-
-    /// 等待期间的进度提示：明确告诉用户「写完保存就会自动收回来」。
-    private var markupStatusPill: some View {
-        HStack(spacing: 8) {
-            ProgressView().controlSize(.small)
-            Text(markup.phase == .opening
-                 ? l10n.t("正在打开「标记」…")
-                 : l10n.t("在 iPad 上写，保存后自动回来"))
-                .font(.system(size: 11))
-            Button(l10n.t("取消")) { markup.cancel() }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(.regularMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12)))
-        .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
-    }
-
-    /// 失败提示：最常见的是没给「辅助功能」权限，直接给一个跳转按钮。
-    private func markupFailureBanner(_ message: String) -> some View {
-        VStack(spacing: 6) {
-            Text(message)
-                .font(.system(size: 11))
-                .foregroundStyle(.primary)
-                .multilineTextAlignment(.center)
-            HStack(spacing: 12) {
-                if message.contains("辅助功能") {
-                    Button(l10n.t("去授权")) { openAccessibilitySettings() }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                }
-                Button(l10n.t("知道了")) { markup.reset() }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .strokeBorder(Color.primary.opacity(0.12)))
-        .padding(8)
+        .disabled(markup.isBusy)
+        .help(l10n.t("把这张稿纸交给系统「标记」打开；iPad / iPhone 连上后用 Apple Pencil 接着写，写完保存会自动收回"))
     }
 
     private func beginMarkupRoundTrip() {
         guard canvasSize.width > 1, canvasSize.height > 1 else { return }
+        guard let target else { return }
         let ink = currentStroke.count > 1 ? savedStrokes + [currentStroke] : savedStrokes
         guard let png = CanvasSnapshot.png(paper: paper, backdrop: inkBackdrop,
                                            strokes: ink, size: canvasSize) else { return }
+
+        let reader = self.reader
         markup.start(png: png) { data in
-            // 回来的图已经含纸色 + 底图 + 刚写的笔迹，直接当新底图；
-            // 笔迹层清空，避免和烘进图里的笔迹重影。
-            inkBackdrop = data
-            savedStrokes = []
-            currentStroke = []
-            flush()
+            // 回来的图已经含纸张 + 底图 + 刚写的笔迹 → 直接存成新底图。
+            // 此时面板是收起的，所以写模型而不是改视图状态。
+            reader.applyHandwritingBackdrop(data, for: target)
+        } onFailure: { message in
+            NotePanelAlert.show(message: message, onOpenSettings: openAccessibilitySettings)
         }
+
+        // 立刻把手稿面板收起来：用户不该同时看到 write notes 和「标记」里的图。
+        reader.requestCloseNotePanel()
     }
 
     private func openAccessibilitySettings() {
@@ -383,8 +322,8 @@ public struct NotePanelView: View {
                             }
                         }
                         if images.isEmpty {
-                            ContentUnavailableView(l10n.t("添加手稿图片"), systemImage: "photo.on.rectangle.angled",
-                                                   description: Text(l10n.t("图库提示")))
+                            ContentUnavailableView(l10n.t("添加纸稿照片"), systemImage: "photo.on.rectangle.angled",
+                                                   description: Text(l10n.t("按顺序添加的纸稿照片会显示在图库中")))
                         }
                     }
                     .padding(10)
@@ -456,8 +395,25 @@ public struct NotePanelView: View {
         selectedImageIndex = images.isEmpty ? 0 : images.count - 1
     }
 
-    private func scheduleSave() {
-        saveTask?.cancel()
+    /// 把 PhotosPicker 选中的照片读成 Data 追加进图库（并立刻落盘）。
+    private func loadSelectedImages(_ items: [PhotosPickerItem]) async {
+        guard !items.isEmpty else { return }
+        var loaded: [Data] = []
+        for item in items {
+            if let data = try? await item.loadTransferable(type: Data.self) {
+                loaded.append(PencilDeviceMenu.pngData(from: data))
+            }
+        }
+        await MainActor.run {
+            guard !loaded.isEmpty else { return }
+            images.append(contentsOf: loaded)
+            selectedImageIndex = images.count - 1
+            selectedImageItems = []
+            flush()
+        }
+    }
+
+    private func scheduleSave() {        saveTask?.cancel()
         saveTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard !Task.isCancelled else { return }
@@ -517,6 +473,28 @@ public struct NotePanelView: View {
         }
     }
 }
+
+// MARK: - Alerts
+
+#if canImport(AppKit)
+/// 面板在「标记」期间是收起的，所以失败提示走系统弹窗，保证用户一定能看到。
+@MainActor
+enum NotePanelAlert {
+    static func show(message: String, onOpenSettings: (() -> Void)? = nil) {
+        let alert = NSAlert()
+        alert.messageText = "没能打开「标记」"
+        alert.informativeText = message
+        if let onOpenSettings, message.contains("辅助功能") {
+            alert.addButton(withTitle: "去授权")
+            alert.addButton(withTitle: "取消")
+            if alert.runModal() == .alertFirstButtonReturn { onOpenSettings() }
+        } else {
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+        }
+    }
+}
+#endif
 
 // MARK: - Helpers
 

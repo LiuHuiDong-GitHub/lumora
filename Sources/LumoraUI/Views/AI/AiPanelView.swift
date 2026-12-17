@@ -200,33 +200,91 @@ public struct AiPanelView: View {
     }
 
     private var composer: some View {
-        HStack(spacing: 8) {
-            TextField(l10n.t("继续提问…"), text: $draft, axis: .vertical)
-                .textFieldStyle(.plain)
-                .font(Lumora.Typo.body)
-                .lineLimit(1...4)
-                .focused($focused)
-                .onSubmit(send)
-            Button(action: send) {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 28, height: 28)
-                    .background(draft.trimmingCharacters(in: .whitespaces).isEmpty
-                                ? Color.secondary.opacity(0.4) : Color.accentColor, in: Circle())
+        VStack(alignment: .leading, spacing: 8) {
+            // 引用条：让用户**看到被引用的到底是什么内容**，而不是只有一个页码。
+            if !reader.quotedInks.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(reader.quotedInks) { ink in
+                            quoteChip(ink)
+                        }
+                    }
+                }
             }
-            .buttonStyle(.plain)
-            .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
-            .hoverTipOnce(l10n.t("发送"), id: "ai.panel.send")
+            HStack(spacing: 8) {
+                TextField(l10n.t("继续提问…"), text: $draft, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(Lumora.Typo.body)
+                    .lineLimit(1...4)
+                    .focused($focused)
+                    .onSubmit(send)
+                Button(action: send) {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 28, height: 28)
+                        .background(canSend
+                                    ? Color.accentColor : Color.secondary.opacity(0.4), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .hoverTipOnce(l10n.t("发送"), id: "ai.panel.send")
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
     }
 
+    private var canSend: Bool {
+        !draft.trimmingCharacters(in: .whitespaces).isEmpty || !reader.quotedInks.isEmpty
+    }
+
+    /// 引用小胶囊：缩略图 + 引用内容的开头（不是页码）。
+    private func quoteChip(_ ink: QuotedInk) -> some View {
+        HStack(spacing: 6) {
+            if let image = ink.image {
+                Image(platform: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 28, height: 22)
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            } else {
+                Image(systemName: "text.quote")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 22)
+            }
+            Text(quotePreview(ink))
+                .font(.system(size: 10.5))
+                .lineLimit(1)
+                .foregroundStyle(.primary)
+            Button { reader.removeQuote(id: ink.id) } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(Color.primary.opacity(0.06), in: Capsule())
+        .help(ink.label)
+    }
+
+    private func quotePreview(_ ink: QuotedInk) -> String {
+        let text = ink.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !text.isEmpty else { return ink.label }
+        return String(text.replacingOccurrences(of: "\n", with: " ").prefix(48))
+    }
+
     private func send() {
         let q = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return }
-        reader.sendAiMessage(q)
+        let quotes = reader.quotedInks
+        guard !q.isEmpty || !quotes.isEmpty else { return }
+        // 关键修复：把引用一并送进 AI，之前这里丢了 quotes，
+        // 所以「Ask GPT」只带了个页码，模型根本看不到选中的内容。
+        reader.sendAiMessage(q, quotes: quotes)
+        reader.clearQuotes()
         draft = ""
     }
 }

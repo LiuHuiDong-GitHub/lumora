@@ -56,10 +56,32 @@ final class PDFSurfaceBridge {
         pdfView?.clearSelection()
     }
 
+    /// 当前已经生效的页间隙状态（由 `PDFKitSurface` 读取，避免重复套用）。
+    private(set) var appliedGapCollapsed: Bool?
+    /// 正在为「改布局后归位」而调整滚动：这期间 PDFView 发的翻页通知不算用户翻页。
+    private(set) var isAdjustingScroll = false
+
+    /// 合并 / 恢复页间隙。
+    ///
+    /// 关键是**锚定当前阅读位置**：先记下「当前页顶 + 页内偏移」，改完页面
+    /// 布局后把这个相对位置摆回去，所以页面不会跳到别的页；`animated` 为真时
+    /// 用 0.18s 的滑行把视图送回锚点，视觉上就是页面「滑拢」而不是硬切。
+    func setPageGaps(collapsed: Bool, animated: Bool) {
+        guard let pdfView else { return }
+        guard appliedGapCollapsed != collapsed else { return }
+        appliedGapCollapsed = collapsed
+        preservingScroll(animated: animated) {
+            pdfView.displaysPageBreaks = !collapsed
+            pdfView.pageBreakMargins = collapsed
+                ? NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+                : NSEdgeInsets(top: 8, left: 0, bottom: 8, right: 0)
+        }
+    }
+
     /// Runs `changes` (e.g. a display-document rebuild) while keeping the user's
     /// scroll position: the offset relative to the current page's top is
     /// restored afterwards, so trimming the virtual page doesn't jump the view.
-    func preservingScroll(_ changes: () -> Void) {
+    func preservingScroll(animated: Bool = false, _ changes: () -> Void) {
         guard let pdfView, let doc = pdfView.document,
               let page = pdfView.currentPage,
               let clip = pdfView.documentView?.enclosingScrollView?.contentView else {
@@ -71,6 +93,8 @@ final class PDFSurfaceBridge {
         let relativeY = clip.bounds.origin.y - pageTopBefore
         let originX = clip.bounds.origin.x
 
+        isAdjustingScroll = true
+        defer { isAdjustingScroll = false }
         changes()
         pdfView.layoutDocumentView()
 
@@ -78,8 +102,20 @@ final class PDFSurfaceBridge {
               displayIndex < newDoc.pageCount,
               let newPage = newDoc.page(at: displayIndex) else { return }
         let pageTopAfter = pdfView.convert(cgPointOnPageTop(newPage), from: newPage).y
-        clip.scroll(to: NSPoint(x: originX, y: pageTopAfter + relativeY))
-        pdfView.enclosingScrollView?.reflectScrolledClipView(clip)
+        let target = NSPoint(x: originX, y: pageTopAfter + relativeY)
+        if animated {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.18
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                context.allowsImplicitAnimation = true
+                clip.animator().setBoundsOrigin(target)
+            } completionHandler: {
+                pdfView.enclosingScrollView?.reflectScrolledClipView(clip)
+            }
+        } else {
+            clip.scroll(to: target)
+            pdfView.enclosingScrollView?.reflectScrolledClipView(clip)
+        }
         pdfView.layoutDocumentView()
     }
 

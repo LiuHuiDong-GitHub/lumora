@@ -224,9 +224,9 @@ final class PencilDeviceTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(thin, 1, "不会细到看不见")
     }
 
-    // MARK: 悬停才露出设备按钮
+    // MARK: 画笔入口常驻显示（不再依赖鼠标悬停）
 
-    func testHandwritingCanvasRevealsTheDeviceButtonOnlyWhenHovered() throws {
+    func testHandwritingCanvasAlwaysShowsTheWriteOnDeviceButton() throws {
         let target = NotePanelTarget(annotationID: "hand-1", pageNumber: 2)
         state.openNotePanel(annotationID: target.annotationID, page: 2)
         state.notePanelMode = .handwriting
@@ -267,16 +267,19 @@ final class PencilDeviceTests: XCTestCase {
             return count
         }
 
+        // 新规则：入口固定在「稿纸」与「清空」之间常驻显示，
+        // 所以悬停前后画面应当**完全一致**（不再有出现/消失的动画）。
         let inBand = changedPixels((bandLeft, bandTop, bandRight, bandBottom))
-        // 对照：手稿区顶部同样大小的一块，应该几乎没变化。
-        let controlTop = Int(rect.minY + 90) * 2
-        let controlBottom = Int(rect.minY + 166) * 2
-        let control = changedPixels((bandLeft, controlTop, bandRight, controlBottom))
+        XCTAssertLessThan(inBand, 60,
+                          "入口应常驻，悬停不该再让它出现/消失（变化像素 \(inBand)）")
 
-        XCTAssertGreaterThan(inBand, 400,
-                             "悬停手稿区后，底部居中应出现设备按钮（变化像素 \(inBand)）")
-        XCTAssertGreaterThan(inBand, control * 4 + 100,
-                             "变化应集中在底部居中（底部 \(inBand) vs 对照 \(control)）")
+        // 而且它在「稿纸」与「清空」之间的那一行里确实画了东西：
+        // 该行中间一段应有明显深于背景的像素（按钮边框/文字）。
+        let rowY = Int(rect.minY + 34) * 2
+        var ink = 0
+        for x in Int(rect.midX - 70) * 2 ..< Int(rect.midX + 70) * 2
+        where idle.lum(x, rowY) < 232 { ink += 1 }
+        XCTAssertGreaterThan(ink, 40, "顶部行中间应有常驻的「连接 iPad / iPhone 写稿」入口")
     }
 
     func testHoverPickerSwitchesContentImmediatelyAtZeroDelay() {

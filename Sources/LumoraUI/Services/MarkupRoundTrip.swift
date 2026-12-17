@@ -126,6 +126,13 @@ public enum FinderMarkup {
     }
 
     /// 用 Finder 的「快速操作 ▸ 标记」打开这个文件。
+    ///
+    /// 全程只有三步等待，且都是「等到就立刻往下走」而不是硬等：
+    /// 1. 等访达把文件选中（最多 700ms）；
+    /// 2. 右键后等上下文菜单真的出现（最多 500ms）——菜单一出现就立刻发按键，
+    ///    用户几乎看不到菜单停留；
+    /// 3. 按键之间的间隔压到 110ms，整串 Q A Enter M Enter 约 0.5 秒走完。
+    /// 加起来从约 3.5 秒降到 0.8 秒左右，过程基本一闪而过。
     @MainActor
     public static func open(_ url: URL) async -> Result<Void, Failure> {
         guard isTrusted else {
@@ -137,25 +144,85 @@ public enum FinderMarkup {
             return .failure(.finderNotRunning)
         }
 
-        // 1) 在访达里定位并选中
+        // 1) 在访达里定位并选中，然后**轮询**等它真的选中（比固定等 900ms 快一倍）
         NSWorkspace.shared.activateFileViewerSelecting([url])
         finder.activate(options: [.activateAllWindows])
-        try? await Task.sleep(nanoseconds: 900_000_000)
+        let pid = finder.processIdentifier
 
-        // 2) 读「被选中那一行」的屏幕矩形（绝不能拿整张列表，否则会点到列标题）
-        guard let row = selectedRowRect(app: finder.processIdentifier) else {
-            return .failure(.selectionNotFound)
+        // 把访达窗口缩到屏幕右下角的一小块：右键菜单、按键都发生在这个小窗口里，
+        // 用户几乎不会注意到（整段过程不到 1 秒）。
+        var row: CGRect? = await poll(timeoutMS: 450, intervalMS: 40) { () -> CGRect? in
+            shrinkFinderWindow(app: pid)
+            return selectedRowRect(app: pid)
         }
-
-        // 3) 右键 → Q A Enter M Enter
+        if row == nil {
+            row = await poll(timeoutMS: 500, intervalMS: 60) {
+                selectedRowRect(app: pid)
+            }
+        }
+        guard let row else { return .failure(.selectionNotFound) }
+        // 2) 右键，然后等菜单出现（出现就立刻继续，不浪费一帧）
         let point = CGPoint(x: row.minX + 80, y: row.midY)
         postClick(point, right: true)
-        try? await Task.sleep(nanoseconds: 1_000_000_000)
-        for code in keySequence {
+        _ = await poll(timeoutMS: 500, intervalMS: 25) {
+            contextMenuIsVisible() ? true : nil
+        }
+
+        // 3) 按键：Q A 几乎连发，Enter/M/Enter 之间只留足够让菜单跟上的间隔
+        for (index, code) in keySequence.enumerated() {
             postKey(code)
-            try? await Task.sleep(nanoseconds: 480_000_000)
+            if index < keySequence.count - 1 {
+                try? await Task.sleep(nanoseconds: 110_000_000)
+            }
         }
         return .success(())
+    }
+
+    /// 反复跑 `probe` 直到拿到非 nil 结果或超时。
+    private static func poll<T>(timeoutMS: Int, intervalMS: Int,
+                                _ probe: () -> T?) async -> T? {
+        let steps = max(1, timeoutMS / max(intervalMS, 1))
+        for _ in 0..<steps {
+            if let value = probe() { return value }
+            try? await Task.sleep(nanoseconds: UInt64(intervalMS) * 1_000_000)
+        }
+        return probe()
+    }
+
+    /// 把访达最前面的窗口缩到屏幕右下角，减少这一套操作被用户「看见」的面积。
+    /// 失败就什么也不做（不影响主流程）。
+    static func shrinkFinderWindow(app pid: pid_t) {
+        let axApp = AXUIElementCreateApplication(pid)
+        guard let windows = copyValue(axApp, kAXWindowsAttribute) as? [AXUIElement],
+              let window = windows.first else { return }
+        // 只在还没缩过的时候动，避免每 40ms 重复设置把窗口抖起来。
+        if let size = copySize(window, kAXSizeAttribute), size.width <= 460, size.height <= 300 {
+            return
+        }
+        let screen = NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        var targetSize = CGSize(width: 440, height: 280)
+        if let sizeValue = AXValueCreate(.cgSize, &targetSize) {
+            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
+        }
+        var origin = CGPoint(x: screen.maxX - 440 - 12, y: screen.minY + 12)
+        if let originValue = AXValueCreate(.cgPoint, &origin) {
+            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, originValue)
+        }
+    }
+
+    /// 上下文菜单在 WindowServer 里是 Finder 名下的浮层窗口（layer > 0）。
+    /// 用这个信号判断「菜单真的弹出来了」，比 sleep 更准也更快。
+    static func contextMenuIsVisible() -> Bool {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for window in list {
+            guard let owner = window[kCGWindowOwnerName as String] as? String, owner == "Finder",
+                  let layer = window[kCGWindowLayer as String] as? Int, layer > 0 else { continue }
+            return true
+        }
+        return false
     }
 
     // MARK: 找选中行
@@ -283,6 +350,10 @@ public final class MarkupRoundTrip: ObservableObject {
 
     public typealias Opener = @MainActor (URL) async -> Result<Void, FinderMarkup.Failure>
 
+    /// 全局唯一实例：手稿面板在「标记」期间会收起关闭，
+    /// 往返必须活在面板之外，否则收图回调会随着视图一起消失。
+    public static let shared = MarkupRoundTrip()
+
     @Published public private(set) var phase: Phase = .idle
     /// 正在等回来的文件（用于界面显示进度）。
     @Published public private(set) var pendingFileName: String?
@@ -295,6 +366,7 @@ public final class MarkupRoundTrip: ObservableObject {
 
     private var task: Task<Void, Never>?
     private var fileURL: URL?
+    private var failureHandler: (@MainActor (String) -> Void)?
 
     public init(opener: @escaping Opener = { await FinderMarkup.open($0) },
                 directory: URL = MarkupRoundTrip.defaultDirectory,
@@ -322,14 +394,18 @@ public final class MarkupRoundTrip: ObservableObject {
     }
 
     /// 把这张画布送去「标记」；用户写完并保存后，`onImport` 会拿到新图。
-    public func start(png: Data, onImport: @escaping @MainActor (Data) -> Void) {
+    /// 打开失败（多半是缺「辅助功能」权限）时走 `onFailure`，让界面去提示。
+    public func start(png: Data,
+                      onImport: @escaping @MainActor (Data) -> Void,
+                      onFailure: (@MainActor (String) -> Void)? = nil) {
         guard !isBusy else { return }
         cancel()
+        failureHandler = onFailure
 
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {
-            phase = .failed("创建临时目录失败：\(error.localizedDescription)")
+            fail("创建临时目录失败：\(error.localizedDescription)")
             return
         }
 
@@ -339,7 +415,7 @@ public final class MarkupRoundTrip: ObservableObject {
         do {
             try png.write(to: url, options: .atomic)
         } catch {
-            phase = .failed("写入画布图片失败：\(error.localizedDescription)")
+            fail("写入画布图片失败：\(error.localizedDescription)")
             return
         }
 
@@ -401,6 +477,7 @@ public final class MarkupRoundTrip: ObservableObject {
         task = nil
         if case .imported = phase {} else if case .failed = phase {} else { phase = .idle }
         pendingFileName = nil
+        failureHandler = nil
         cleanUp()
     }
 
@@ -414,6 +491,7 @@ public final class MarkupRoundTrip: ObservableObject {
         phase = .failed(message)
         pendingFileName = nil
         cleanUp()
+        failureHandler?(message)
     }
 
     private func cleanUp() {

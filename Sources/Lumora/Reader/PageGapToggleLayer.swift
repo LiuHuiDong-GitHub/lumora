@@ -38,7 +38,13 @@ struct PageGapToggleLayer: View {
                 if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
             }
             .onTapGesture(count: 2) {
-                withAnimation(.easeInOut(duration: 0.22)) { reader.togglePageGaps() }
+                // 先让 PDF 层锚定当前页滑行合并，再同步状态；
+                // 这样页面不会闪跳到别的页，过渡也是滑动的而不是硬切。
+                let collapsed = !reader.pageGapsCollapsed
+                bridge.setPageGaps(collapsed: collapsed, animated: true)
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    reader.setPageGapsCollapsed(collapsed)
+                }
             }
             .overlay {
                 if hoveredStrip == strip {

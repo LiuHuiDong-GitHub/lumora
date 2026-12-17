@@ -108,6 +108,10 @@ public final class ReaderState {
     }
 
     @ObservationIgnored private var autosaveTask: Task<Void, Never>?
+    /// 正在流式输出的 AI 回答任务；切换文档时必须取消，避免串到下一个 PDF。
+    @ObservationIgnored private var aiStreamCancel: Task<Void, Never>?
+    /// 文档加载令牌：每次打开自增，晚到的旧加载结果靠它被丢弃。
+    @ObservationIgnored private var documentLoadToken = 0
 
     private init() {
         pdfInfo = PDFDocumentInfo(fileName: "", fileURL: nil, pageCount: 0,
@@ -153,22 +157,33 @@ public final class ReaderState {
         aiPanelMode = .collapsed
         conversations = []; currentConversationID = nil
         quotedInks = []
+        // 上一个文档的流式回答必须立刻停掉，否则第二个 PDF 会继续往里追加。
+        aiStreamCancel?.cancel()
+        aiStreamCancel = nil
+        isAiStreaming = false
+        streamingMessageID = nil
         SpeechService.shared.stop()
         ThumbnailProvider.shared.clear()
         StudyGuideCenter.shared.documentClosed()
 
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
 
+        // 每次打开都换一个令牌：先发起的加载即使后完成也绝不覆盖当前文档的
+        // 大纲 / 笔记 / AI 历史（曾经就是这里让第二个 PDF 顶着第一个 PDF 的问答）。
+        documentLoadToken &+= 1
+        let token = documentLoadToken
+
         Task.detached(priority: .userInitiated) {
             let service = PDFKitDocumentService()
             let ok = service.load(url: url)
             let scanned = ok ? service.isScanned() : false
             await MainActor.run {
+                let st = ReaderState.shared
+                guard st.documentLoadToken == token else { return }   // 已经被更新的打开操作取代
                 guard ok, let doc = service.document else {
-                    ReaderState.shared.isLoadingDocument = false
+                    st.isLoadingDocument = false
                     return
                 }
-                let st = ReaderState.shared
                 st.pdfService = service
                 st.pdfInfo = PDFDocumentInfo(fileName: url.lastPathComponent,
                                              fileURL: url.path,
@@ -194,6 +209,7 @@ public final class ReaderState {
                         let items = service.buildOutline()
                         await MainActor.run {
                             let s = ReaderState.shared
+                            guard s.documentLoadToken == token else { return }
                             s.outline = items
                             s.isOutlineLoading = false
                             s.refreshStudyGuide()
@@ -693,7 +709,13 @@ public final class ReaderState {
     public static let pageGapHeight: CGFloat = 16
 
     public func togglePageGaps() {
-        pageGapsCollapsed.toggle()
+        setPageGapsCollapsed(!pageGapsCollapsed)
+    }
+
+    /// 显式设置合并状态（页面层会在改动前锚定阅读位置，避免跳页）。
+    public func setPageGapsCollapsed(_ collapsed: Bool) {
+        guard pageGapsCollapsed != collapsed else { return }
+        pageGapsCollapsed = collapsed
         bumpDisplay()
     }
 
@@ -1109,15 +1131,88 @@ public final class ReaderState {
         return data
     }
 
-    /// 「Ask GPT」：把那一段**文字**（不是截图）作为引用送进 AI 面板的输入框。
-    public func quoteTextSelection(page: Int, text: String) {
+    /// 「标记」往返回收来的手稿：回来的图已经把纸张、底图和刚写的笔迹
+    /// 烘在一起了，所以直接把图存成新底图，并把笔迹层清空（否则重影）。
+    /// 面板此时通常是收起的，所以这里直接写模型，不依赖任何视图还活着。
+    public func applyHandwritingBackdrop(_ data: Data, for target: NotePanelTarget) {
+        let existing = noteDraft(for: target)
+        _ = upsertNotePanel(target: target,
+                            content: existing?.content,
+                            source: .applePencil,
+                            imageBase64s: existing?.imageDataBase64s ?? [],
+                            strokes: [],
+                            backdropBase64: data.base64EncodedString())
+        notePanelMode = .handwriting
+        lastInkDeliveryAt = Date()
+    }
+
+    /// 「Ask GPT」：把选中的内容作为引用送进 AI 面板的输入框。
+    ///
+    /// 引用的是**内容本身**，不是「第几页」这种元信息：
+    /// - 能取到文字 → 引用文字，并同时附一张选中片段的缩略图（视觉模型可用）；
+    /// - 文字不可识别（扫描页、公式、图形）→ 引用选中片段的**截图**，尽力 OCR 补文字。
+    public func quoteTextSelection(page: Int, text: String, rects: [NormalizedRect] = []) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
         textSelection = nil
-        let quote = QuotedInk(label: "选中文本 · 第 \(page) 页",
-                              text: trimmed, pageNumber: page, annotationId: nil, image: nil)
-        quotedInks.append(quote)
         aiPanelMode = .input
+
+        if !trimmed.isEmpty {
+            let quote = QuotedInk(label: "选中文本 · 第 \(page) 页",
+                                  text: trimmed, pageNumber: page, annotationId: nil, image: nil)
+            quotedInks.append(quote)
+            captureSelection(page: page, rects: rects, quoteID: quote.id, ocrFallback: false)
+            return
+        }
+
+        // 没有可识别文字：用截图顶上，否则 AI 只收到一个页码，等于没引用。
+        guard !rects.isEmpty else { return }
+        let quote = QuotedInk(label: "选段截图 · 第 \(page) 页",
+                              text: nil, pageNumber: page, annotationId: nil, image: nil)
+        quotedInks.append(quote)
+        captureSelection(page: page, rects: rects, quoteID: quote.id, ocrFallback: true)
+    }
+
+    /// 把选中片段的截图（以及尽力而为的 OCR 文字）补进引用。
+    private func captureSelection(page: Int, rects: [NormalizedRect],
+                                  quoteID: String, ocrFallback: Bool) {
+        guard let service = pdfService, let region = Self.unionRegion(of: rects) else { return }
+        Task.detached(priority: .userInitiated) {
+            guard let jpeg = service.regionImageJPEG(pageNumber: page, region: region) else { return }
+            let image = PlatformImage(data: jpeg)
+            let ocr = ocrFallback
+                ? image.flatMap { service.ocrImage($0) }?.trimmingCharacters(in: .whitespacesAndNewlines)
+                : nil
+            await MainActor.run {
+                let s = ReaderState.shared
+                guard let i = s.quotedInks.firstIndex(where: { $0.id == quoteID }) else { return }
+                if let image { s.quotedInks[i].image = image }
+                if s.quotedInks[i].text == nil, let ocr, !ocr.isEmpty {
+                    s.quotedInks[i].text = "【第 \(page) 页选段截图】\n" + ocr
+                }
+            }
+        }
+    }
+
+    /// 多行选中矩形 → 一个能直接截图的区域。
+    /// 注意 `NormalizedRect` 的 y 是从页底算的（PDF 坐标），这里翻成从页顶算。
+    static func unionRegion(of rects: [NormalizedRect]) -> ChunkRegion? {
+        guard !rects.isEmpty else { return nil }
+        var minX = 1.0, maxX = 0.0, top = 1.0, bottom = 0.0
+        for r in rects {
+            minX = min(minX, r.x)
+            maxX = max(maxX, r.x + r.width)
+            let topY = 1 - (r.y + r.height)
+            let bottomY = 1 - r.y
+            top = min(top, topY)
+            bottom = max(bottom, bottomY)
+        }
+        guard maxX > minX, bottom > top else { return nil }
+        let pad = 0.01
+        let x = max(0, minX - pad)
+        let y = max(0, top - pad)
+        return ChunkRegion(x: x, y: y,
+                           width: min(1, maxX + pad) - x,
+                           height: min(1, bottom + pad) - y)
     }
 
     /// 「write notes」：在选中的文字上铺一层浅色透明涂鸦（高亮），并把它作为
@@ -1312,9 +1407,17 @@ public final class ReaderState {
         let stream = AIService.shared.streamReply(to: trimmed, context: aiContext,
                                                   ragSnippets: ragSnippets)
 
-        Task { @MainActor in
+        aiStreamCancel?.cancel()
+        aiStreamCancel = Task { @MainActor in
             var acc = ""
             var flushAt = Date()
+            defer {
+                if self.streamingMessageID == assistantID {
+                    isAiStreaming = false
+                    streamingMessageID = nil
+                }
+                aiStreamCancel = nil
+            }
             do {
                 for try await delta in stream {
                     acc += delta
@@ -1330,8 +1433,6 @@ public final class ReaderState {
                 let msg = acc.isEmpty ? "(AI 调用失败：\(error))" : acc
                 Self.updateMessage(convID: convID, id: assistantID, content: msg, model: nil)
             }
-            isAiStreaming = false
-            streamingMessageID = nil
         }
     }
 
@@ -1463,6 +1564,10 @@ public final class ReaderState {
         notes = file.notes
         bookmarks = file.bookmarks
         conversations = file.aiConversations
+        // 历史跟着文档走：当前会话必须重新指向这份文档里最近的一条，
+        // 否则面板会继续显示上一个 PDF 的对话。
+        currentConversationID = conversations.max(by: { $0.updatedAt < $1.updatedAt })?.id
+        quotedInks = []
         pdfChunks = file.chunks ?? []
         if let frame = file.notePanelFrame { notePanelFrame = frame }
         isDirty = false

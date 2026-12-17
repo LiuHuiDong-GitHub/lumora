@@ -68,9 +68,12 @@ final class NotePanelLayoutTests: XCTestCase {
         return Bitmap(p: pixels, w: w, h: h)
     }
 
-    /// 面板矩形（points → 2x 位图像素）与内边间隙（14pt = 28px）。
+    /// 面板矩形（points → 2x 位图像素）。
+    /// 顶部留白仍是 14pt（=28px），左右与底部现在为 0（按新需求贴边）。
     private struct Panel {
-        let r: CGRect; let gutterPx: Int = 28
+        let r: CGRect
+        let gutterPx: Int = 0          // 左右内边距 = 0
+        let topPaddingPx: Int = 28
         var minX: Int { Int(r.minX) }; var maxX: Int { Int(r.maxX) }
         var minY: Int { Int(r.minY) }; var maxY: Int { Int(r.maxY) }
         var midX: Int { Int(r.midX) }
@@ -105,18 +108,23 @@ final class NotePanelLayoutTests: XCTestCase {
         // 胶囊行（约 16..48pt）应横跨整个面板内宽：两端都是胶囊，中间要么是
         // 胶囊底（~227）要么是选中项的白色滑块（~250），绝不会是素材底（~241）。
         let pickerY = panel.minY + 64
-        var capsulePx = 0
-        for x in panel.minX + panel.gutterPx ..< panel.maxX - panel.gutterPx {
-            let l = bm.lum(x, pickerY)
-            if l < 235 || l > 247 { capsulePx += 1 }
+        // 分段选择器有三个标签，横跨面板大部分宽度；量它的实际跨度，
+        // 而不是假定它一定贴边（左右内边距为 0 后，选择器仍自带呼吸感）。
+        var darkCount = 0
+        var firstDark: Int?
+        var lastDark: Int?
+        for x in panel.minX + 2 ..< panel.maxX - 2 where bm.lum(x, pickerY) < 235 {
+            darkCount += 1
+            if firstDark == nil { firstDark = x }
+            lastDark = x
         }
-        let inner = panel.maxX - panel.minX - 2 * panel.gutterPx
-        XCTAssertGreaterThanOrEqual(Double(capsulePx) / Double(inner), 0.90,
-                              "胶囊行应横跨整个面板内宽")
-        XCTAssertLessThan(bm.lum(panel.minX + panel.gutterPx + 2, pickerY), 235,
-                          "内宽左端是分段选择器")
-        XCTAssertLessThan(bm.lum(panel.maxX - panel.gutterPx - 2, pickerY), 235,
-                          "内宽右端是分段选择器")
+        XCTAssertGreaterThan(darkCount, 120, "第一行应是一排分段选择器标签")
+        guard let first = firstDark, let last = lastDark else {
+            XCTFail("第一行找不到分段选择器"); return
+        }
+        let spread = Double(last - first) / Double(panel.maxX - panel.minX)
+        XCTAssertGreaterThan(spread, 0.40,
+                             "分段选择器应横跨面板大部分宽度（实测 \(Int(spread * 100))%）")
 
         // 标题行存在时，标题文字会占据顶部留白（约 6..24pt）；移除后该区域干净。
         var darkAboveCapsule = 0
@@ -138,19 +146,19 @@ final class NotePanelLayoutTests: XCTestCase {
         let innerFromLeft = panel.minX + panel.gutterPx
         let innerToRight = panel.maxX - panel.gutterPx
 
-        // 左边缘：第一个明显深于素材的点，应贴近面板左内边（14pt）。
-        guard let left = darkRun(bm, panel.midY + 80, innerFromLeft - 12, innerFromLeft + 20)?.0 else {
+        // 左边缘：左右内边距为 0，内容应几乎贴住面板左边界。
+        guard let left = darkRun(bm, panel.midY + 80, innerFromLeft, innerFromLeft + 24)?.0 else {
             XCTFail("找不到内容区左边缘"); return
         }
-        XCTAssertLessThan(abs(left - innerFromLeft), 8,
-                          "内容左边缘应与面板左内边对齐（测得 \(left - panel.minX)px，期望 28px）")
+        XCTAssertLessThan(abs(left - innerFromLeft), 6,
+                          "内容左边缘应贴住面板左边（测得 \(left - panel.minX)px，期望 0px）")
 
         // 右边缘。
-        guard let right = darkRun(bm, panel.midY + 80, innerToRight - 20, innerToRight + 12)?.1 else {
+        guard let right = darkRun(bm, panel.midY + 80, innerToRight - 24, innerToRight)?.1 else {
             XCTFail("找不到内容区右边缘"); return
         }
-        XCTAssertLessThan(abs(right - innerToRight), 8,
-                          "内容右边缘应与面板右内边对齐（测得 \(panel.maxX - right)px，期望 28px）")
+        XCTAssertLessThan(abs(right - innerToRight), 6,
+                          "内容右边缘应贴住面板右边（测得 \(panel.maxX - right)px，期望 0px）")
 
         // 底边：最低的、横跨面板绝大部分宽度的编辑器底行，应在面板底内边附近。
         var bottomEdge: Int? = nil
@@ -163,8 +171,8 @@ final class NotePanelLayoutTests: XCTestCase {
         }
         guard let bottom = bottomEdge else { XCTFail("找不到内容区底边"); return }
         let gapToPanelBottom = panel.maxY - bottom
-        XCTAssertLessThan(gapToPanelBottom, 34, "内容底部应几乎贴齐面板底部（差 \(gapToPanelBottom)px，期望 28px）")
-        XCTAssertGreaterThan(gapToPanelBottom, 16, "内容不应把面板底撑爆")
+        XCTAssertLessThan(gapToPanelBottom, 10, "底部内边距为 0，内容应贴齐面板底（差 \(gapToPanelBottom)px）")
+        XCTAssertGreaterThanOrEqual(gapToPanelBottom, 0, "内容不应把面板底撑爆")
     }
 
     // MARK: 3. 当天首次进入显示一次占位提示
