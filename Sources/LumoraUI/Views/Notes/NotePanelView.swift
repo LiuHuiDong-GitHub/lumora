@@ -1,6 +1,9 @@
 import SwiftUI
 import LumoraCore
 import PhotosUI
+#if canImport(AppKit)
+import AppKit
+#endif
 
 /// The floating note panel: no “取消 / 保存 / 完成” buttons — anything you add
 /// (text / ink / images) saves itself, together with the panel's size and
@@ -48,6 +51,10 @@ public struct NotePanelView: View {
 
     /// 从 iPhone / iPad 连续互通速绘拿到的底图（铺在手稿最下面）。
     @State private var inkBackdrop: Data?
+    /// 「在 iPad / iPhone 上手写」往返：画布送进系统「标记」，写完保存后收回来。
+    @StateObject private var markup = MarkupRoundTrip()
+    /// 手稿画布当前的点尺寸（渲染快照要用）。
+    @State private var canvasSize: CGSize = .zero
     /// 鼠标停在手稿区时才露出底部居中的「连接画笔设备」按钮。
     @State private var hoveringCanvas = false
     /// 上一笔的平均压感（真机 iPad + Apple Pencil 才有）。
@@ -201,40 +208,145 @@ public struct NotePanelView: View {
             }
             // 真实笔迹层：鼠标 / 触控板 / Sidecar Apple Pencil（带压感）都能画，
             // 速绘底图铺在笔迹下面，⌘V 可直接粘图。
-            InkCanvas(backdrop: inkBackdrop, paper: paper,
-                      strokes: savedStrokes.map { $0.map { CGPoint(x: $0.x, y: $0.y) } },
-                      lineWidth: 2,
-                      onCommit: { stroke, pressure in
-                          savedStrokes.append(stroke[0])
-                          lastPressure = pressure
-                          flush()
-                      },
-                      onImagePasted: { data in
-                          inkBackdrop = data
-                          flush()
-                      })
-            .contentShape(Rectangle())
-            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.09)))
-            // 悬停手稿时，底部居中露出「连接画笔设备」（与 macOS 图片编辑器一致）。
-            .overlay(alignment: .bottom) {
-                if hoveringCanvas || pretendHoveringCanvas {
-                    VStack(spacing: 5) {
-                        PencilDeviceButton { data in
-                            // 速绘到手 → 铺进手稿并立刻保存到 .lumora。
-                            inkBackdrop = data
-                            flush()
+            GeometryReader { geo in
+                InkCanvas(backdrop: inkBackdrop, paper: paper,
+                          strokes: savedStrokes.map { $0.map { CGPoint(x: $0.x, y: $0.y) } },
+                          lineWidth: 2,
+                          onCommit: { stroke, pressure in
+                              savedStrokes.append(stroke[0])
+                              lastPressure = pressure
+                              flush()
+                          },
+                          onImagePasted: { data in
+                              inkBackdrop = data
+                              flush()
+                          })
+                .contentShape(Rectangle())
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.09)))
+                // 悬停手稿时，底部居中露出画笔入口（与 macOS 图片编辑器一致）。
+                .overlay(alignment: .bottom) {
+                    if markup.isBusy {
+                        markupStatusPill
+                            .padding(.bottom, 10)
+                    } else if hoveringCanvas || pretendHoveringCanvas {
+                        VStack(spacing: 5) {
+                            markupButton
+                            PencilDeviceButton { data in
+                                // 速绘到手 → 铺进手稿并立刻保存到 .lumora。
+                                inkBackdrop = data
+                                flush()
+                            }
                         }
+                        .padding(.bottom, 10)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
-                    .padding(.bottom, 10)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
-            }
-            .onHover { inside in
-                withAnimation(.easeInOut(duration: 0.16)) { hoveringCanvas = inside }
+                .overlay(alignment: .top) {
+                    if case .failed(let message) = markup.phase {
+                        markupFailureBanner(message)
+                    }
+                }
+                .onHover { inside in
+                    withAnimation(.easeInOut(duration: 0.16)) { hoveringCanvas = inside }
+                }
+                .onAppear { canvasSize = geo.size }
+                .onChange(of: geo.size) { _, size in canvasSize = size }
             }
         }
+    }
+
+    // MARK: 手写往返（Markup）
+
+    /// 底部主按钮：把**当前这张画布**（纸色 + 底图 + 已有笔迹）交给系统「标记」，
+    /// 用户就能用 iPad / iPhone 接着写。
+    private var markupButton: some View {
+        Button(action: beginMarkupRoundTrip) {
+            HStack(spacing: 6) {
+                Image(systemName: "pencil.tip.crop.circle")
+                    .font(.system(size: 11, weight: .semibold))
+                Text(l10n.t("在 iPad / iPhone 上手写"))
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(.regularMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.45)))
+            .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(l10n.t("把这张手稿交给系统「标记」打开；iPad / iPhone 连上后用 Apple Pencil 接着写，写完保存会自动回到这里"))
+    }
+
+    /// 等待期间的进度提示：明确告诉用户「写完保存就会自动收回来」。
+    private var markupStatusPill: some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text(markup.phase == .opening
+                 ? l10n.t("正在打开「标记」…")
+                 : l10n.t("在 iPad 上写，保存后自动回来"))
+                .font(.system(size: 11))
+            Button(l10n.t("取消")) { markup.cancel() }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12)))
+        .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+    }
+
+    /// 失败提示：最常见的是没给「辅助功能」权限，直接给一个跳转按钮。
+    private func markupFailureBanner(_ message: String) -> some View {
+        VStack(spacing: 6) {
+            Text(message)
+                .font(.system(size: 11))
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 12) {
+                if message.contains("辅助功能") {
+                    Button(l10n.t("去授权")) { openAccessibilitySettings() }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+                Button(l10n.t("知道了")) { markup.reset() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(Color.primary.opacity(0.12)))
+        .padding(8)
+    }
+
+    private func beginMarkupRoundTrip() {
+        guard canvasSize.width > 1, canvasSize.height > 1 else { return }
+        let ink = currentStroke.count > 1 ? savedStrokes + [currentStroke] : savedStrokes
+        guard let png = CanvasSnapshot.png(paper: paper, backdrop: inkBackdrop,
+                                           strokes: ink, size: canvasSize) else { return }
+        markup.start(png: png) { data in
+            // 回来的图已经含纸色 + 底图 + 刚写的笔迹，直接当新底图；
+            // 笔迹层清空，避免和烘进图里的笔迹重影。
+            inkBackdrop = data
+            savedStrokes = []
+            currentStroke = []
+            flush()
+        }
+    }
+
+    private func openAccessibilitySettings() {
+        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        if let url { NSWorkspace.shared.open(url) }
     }
 
     private var imageGallery: some View {
@@ -357,13 +469,11 @@ public struct NotePanelView: View {
     private func flush() {
         guard let target else { return }
         let ink = currentStroke.count > 1 ? savedStrokes + [currentStroke] : savedStrokes
+        // `InkCanvas` 回调的笔迹已经是画布内的归一化坐标（0…1），
+        // 这里直接用，绝不能再除一次画布尺寸——那样会把笔迹缩到看不见。
         let inkPoints = ink.map { pts -> Stroke in
-            let width = Double(frame.width > 0 ? frame.width : 1)
-            let height = Double(frame.height > 0 ? frame.height : 1)
-            let points = pts.map { p in
-                Point(x: Double(p.x) / width, y: Double(p.y) / height).clamped()
-            }
-            return Stroke(points: points, colorHex: "#202020", lineWidth: 2)
+            Stroke(points: pts.map { Point(x: Double($0.x), y: Double($0.y)).clamped() },
+                   colorHex: "#202020", lineWidth: 2)
         }
         reader.upsertNotePanel(target: target,
                                content: text.isEmpty ? nil : text,
