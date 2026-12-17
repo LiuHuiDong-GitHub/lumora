@@ -1,64 +1,14 @@
-import SwiftUI
+import Foundation
 #if canImport(AppKit)
 import AppKit
 #endif
-import LumoraCore
 
-/// 手稿区底部居中的「连接 iPad / iPhone 画笔」按钮 —— 风格与 macOS
-/// 图片编辑器/快速查看里的标注按钮一致（铅笔圆标 + 下拉箭头）。
+/// 连续互通（iPhone / iPad 速绘、拍照、扫描）与 Sidecar 手写的菜单实现。
 ///
-/// 点开后系统会把「编辑」菜单里常驻的「从 iPhone 或 iPad 添加」一项
-/// 换成附近设备的子菜单（速绘 / 拍照 / 扫描文档）；选设备并完成后，
-/// 带笔迹的图片通过响应链回传到本 Mac 的 `NSServicesMenuRequestor`
-///（`AppController`），直接铺进手稿画布。
-///
-/// 实现依据（与第三方 App 无法调用系统「Annotate on iOS Device」Markup
-/// 私有框架不同，这是 Apple 对第三方 App 开放的等效通道）：
-///   1. 菜单项带 `identifier = NSMenuItem.importFromDeviceIdentifier`
-///      —— AppKit 头文件注明这是 Continuity Camera 菜单项，系统才会注入设备；
-///   2. `target = nil`，动作 `readSelectionFromPasteboard:ofType:` —— 走响应链，
-///      系统才把子菜单换成附近设备；
-///   3. 响应链上常驻实现 `NSServicesMenuRequestor` 的对象（AppController），
-///      系统才会把回传图片交给 App。
-///
-/// 实时压感手写：在 Mac 屏幕上开启 Sidecar（控制中心 → 显示器 → iPad），
-/// 将本画布窗口移到 iPad 上，即可用 Apple Pencil 直接在画布上书写，
-/// 压感粗细实时跟随；无需额外安装任何 iOS 软件。
-public struct PencilDeviceButton: View {
-    @ObservedObject private var l10n = L10n.shared
-    private let onSketch: (Data) -> Void
-
-    public init(onSketch: @escaping (Data) -> Void) {
-        self.onSketch = onSketch
-    }
-
-    public var body: some View {
-        Button {
-            #if canImport(AppKit)
-            PencilDeviceMenu.shared.present(onSketch: onSketch)
-            #endif
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "pencil.and.outline")
-                    .font(.system(size: 11, weight: .semibold))
-                Text(l10n.t("连接 iPad / iPhone"))
-                    .font(.system(size: 11.5, weight: .medium))
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(.regularMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12)))
-            .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .help(l10n.t("用系统连续互通从 iPhone / iPad 插入速绘 / 拍照 / 扫描，铺进手稿画布；\n实时压感手写请开启 Sidecar，将本窗口移到 iPad 上直接用 Apple Pencil 书写"))
-    }
-}
+/// 说明：手稿区那个「连接 iPad / iPhone」入口按钮已按产品要求移除，
+/// 现在的写稿入口是「连接 iPad / iPhone 写稿」（走系统「标记」往返）。
+/// 下面这套菜单仍然保留：主菜单「编辑 ▸ 从 iPhone 或 iPad 添加」常驻项、
+/// 以及剪贴板 / 文件 / Sidecar 三条兜底通路都依赖它。
 
 #if canImport(AppKit)
 import AppKit
