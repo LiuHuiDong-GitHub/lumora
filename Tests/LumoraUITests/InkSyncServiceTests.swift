@@ -1,5 +1,6 @@
 import XCTest
 import SwiftUI
+import Foundation
 @testable import LumoraUI
 @testable import LumoraCore
 
@@ -78,6 +79,35 @@ final class InkSyncServiceTests: XCTestCase {
         InkSyncService.shared.stop()
         XCTAssertNil(InkSyncService.shared.connectedPeerName)
         XCTAssertEqual(InkSyncService.shared.status, "未连接")
+    }
+
+    func testReceivedPacketIsBufferedAndConsumedOnce() {
+        InkSyncService.shared.start { _ in }
+        defer { InkSyncService.shared.stop() }
+
+        let data = makePacket(revision: 5, strokes: sampleStrokes())
+        XCTAssertNotNil(InkSyncService.shared.ingest(data, throttled: false))
+        XCTAssertEqual(InkSyncService.shared.lastReceivedPacket?.revision, 5)
+
+        // 面板打开时补一次，补完即清空，避免重复覆盖用户后续的草稿。
+        XCTAssertEqual(InkSyncService.shared.consumeBuffered()?.revision, 5)
+        XCTAssertNil(InkSyncService.shared.consumeBuffered())
+        XCTAssertNil(InkSyncService.shared.lastReceivedPacket)
+    }
+
+    func testOwnPacketsAreNotEchoed() {
+        var received: [[Stroke]] = []
+        InkSyncService.shared.start { received.append($0) }
+        defer { InkSyncService.shared.stop() }
+
+        // 用本机显示名当 senderID，模拟「自己发出的包被自己收到」。
+        let hostName = Host.current().localizedName ?? "Lumora Mac"
+        let echo = try? JSONEncoder().encode(InkSyncPacket(kind: .drawing, revision: 9,
+                                                            senderID: hostName,
+                                                            strokes: sampleStrokes()))
+        XCTAssertNotNil(echo)
+        XCTAssertNil(InkSyncService.shared.ingest(echo!, throttled: false))
+        XCTAssertTrue(received.isEmpty)
     }
 
     func testServiceTypeIsValidBonjourType() {

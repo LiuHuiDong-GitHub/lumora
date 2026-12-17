@@ -20,7 +20,10 @@ final class CompanionConnection: NSObject, ObservableObject {
     private var session: MCSession!
     private var browser: MCNearbyServiceBrowser!
     private var invitedPeers = Set<String>()
-    private var currentRevision: UInt64 = 0
+    /// 自己发出的快照版本号。
+    private var ownRevision: UInt64 = 0
+    /// 收到的、来自 Mac 的最新快照版本号（两端版本号各自独立递增）。
+    private var lastRemoteRevision: UInt64 = 0
 
     override init() {
         super.init()
@@ -43,8 +46,8 @@ final class CompanionConnection: NSObject, ObservableObject {
 
     func send(strokes: [Stroke], revision: UInt64, kind: InkSyncPacket.Kind) {
         guard let session, !session.connectedPeers.isEmpty else { return }
-        currentRevision = max(currentRevision, revision)
-        let packet = InkSyncPacket(kind: kind, revision: currentRevision,
+        ownRevision = max(ownRevision, revision)
+        let packet = InkSyncPacket(kind: kind, revision: ownRevision,
                                    senderID: Self.peerIdentifier, strokes: strokes)
         guard let data = try? JSONEncoder().encode(packet) else { return }
         do {
@@ -118,9 +121,10 @@ extension CompanionConnection: MCSessionDelegate {
         guard let packet = try? JSONDecoder().decode(InkSyncPacket.self, from: data),
               let packet = packet.validated() else { return }
         Task { @MainActor in
+            // 只认对端发来的、且比上一帧更新的快照（Mac 的版本号也单调递增）。
             guard packet.senderID != Self.peerIdentifier,
-                  packet.revision >= self.currentRevision else { return }
-            self.currentRevision = packet.revision
+                  packet.revision > self.lastRemoteRevision else { return }
+            self.lastRemoteRevision = packet.revision
             self.onDrawing?(packet)
         }
     }

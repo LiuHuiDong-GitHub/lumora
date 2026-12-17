@@ -49,6 +49,8 @@ public struct NotePanelView: View {
     @State private var hoveringCanvas = false
     /// 上一笔的平均压感（真机 iPad + Apple Pencil 才有）。
     @State private var lastPressure: CGFloat = 0.5
+    /// 正在把远端笔迹落到画布；此时不把同一帧再发回 iPad，避免回声环。
+    @State private var applyingRemoteStrokes = false
     /// 跨设备实时同步的一行提示（「已连接 刘的 iPad」/「已接收 12 笔」）。
     @State private var inkSyncNote: String?
 
@@ -99,6 +101,14 @@ public struct NotePanelView: View {
                         if let data = reader.consumePendingInkBackdrop() {
                             inkBackdrop = data
                             flush()
+                        }
+                    }
+                    // 局域网同步：面板关闭期间收到的笔迹，打开面板时补齐。
+                    .onChange(of: reader.notePanel) { _, _ in
+                        flush()
+                        loadNote()
+                        if let packet = inkSync.consumeBuffered() {
+                            applyLiveStrokes(packet.kind == .clear ? [] : packet.strokes)
                         }
                     }
                     .onAppear {
@@ -185,7 +195,8 @@ public struct NotePanelView: View {
                     savedStrokes = []
                     currentStroke = []
                     inkBackdrop = nil
-                    flush()
+                    inkSync.sendClear()
+                    flush(sendToPeer: false)
                 }
                 .buttonStyle(.plain).font(.system(size: 11))
             }
@@ -354,9 +365,8 @@ public struct NotePanelView: View {
         }
     }
 
-    /// Auto-save the panel draft. Empty content is never written; an existing
-    /// note that becomes empty is removed.
-    private func flush() {
+    /// Auto-save the panel draft. `sendToPeer` 控制是否把整张图画推给 iPad。
+    private func flush(sendToPeer: Bool = true) {
         guard let target else { return }
         let ink = currentStroke.count > 1 ? savedStrokes + [currentStroke] : savedStrokes
         let inkPoints = ink.map { pts -> Stroke in
@@ -373,6 +383,9 @@ public struct NotePanelView: View {
                                imageBase64s: images.map { $0.base64EncodedString() },
                                strokes: inkPoints.isEmpty ? nil : inkPoints,
                                backdropBase64: inkBackdrop?.base64EncodedString())
+        if sendToPeer && !applyingRemoteStrokes && !inkPoints.isEmpty {
+            inkSync.sendCurrent(inkPoints)
+        }
     }
 
     // MARK: 跨设备实时手稿（MultipeerConnectivity）
@@ -398,12 +411,17 @@ public struct NotePanelView: View {
 
     /// iPad 端每次送来的是「整张图画」的快照：直接覆盖，天然幂等。
     private func applyLiveStrokes(_ strokes: [Stroke]) {
+        applyingRemoteStrokes = true
         savedStrokes = strokes.map { stroke in
             stroke.points.map { CGPoint(x: $0.x, y: $0.y) }
         }
-        flush()
+        flush(sendToPeer: false)
         reader.flushAutosave()
         inkSyncNote = l10n.t("手稿已同步") + " · \(strokes.count) 笔"
+        // 一帧后解除防回声标记，接下来的本地笔迹才会推回 iPad。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            applyingRemoteStrokes = false
+        }
     }
 
     private func persistFrame(_ f: NotePanelFrame) {

@@ -2,13 +2,15 @@ import Foundation
 import MultipeerConnectivity
 import LumoraCore
 
-/// macOS-side MultipeerConnectivity host. Advertises a local ink session,
-/// accepts exactly one companion at a time, and forwards complete PencilKit
-/// drawing snapshots to the note-panel callback. The connection is encrypted
-/// by MCSession and scoped to the local network; it never sends PDF or note text.
+/// macOS 侧的连续互通 / 局域网笔迹服务：Advertiser 端，等待 iPad/iPhone
+/// 的手稿同步伴侣连接，并把 Mac 端的本地笔迹反向推回去。
+///
+/// 协议见 `LumoraCore.InkSyncPacket`：双端交换**整图快照**（带单调递增的
+/// `revision`），天然幂等，断线重连/丢帧都不会出现笔迹错乱。
 @MainActor
 public final class InkSyncService: NSObject, ObservableObject {
     public static let serviceType = "lumora-ink-v1"
+    public static let shared = InkSyncService()
 
     /// 自测：`LUMORA_INK_DEBUG=1` 时把连接与收笔情况写到 /tmp/lumora_ink.log。
     public nonisolated(unsafe) static var debugLogging = ProcessInfo.processInfo.environment["LUMORA_INK_DEBUG"] != nil
@@ -23,7 +25,6 @@ public final class InkSyncService: NSObject, ObservableObject {
             try? Data(line.utf8).write(to: url)
         }
     }
-    public static let shared = InkSyncService()
 
     @Published public private(set) var connectedPeerName: String?
     @Published public private(set) var status = "等待 iPad 连接"
@@ -32,6 +33,16 @@ public final class InkSyncService: NSObject, ObservableObject {
     private var session: MCSession!
     private var advertiser: MCNearbyServiceAdvertiser!
     private var onStrokes: (([Stroke]) -> Void)?
+
+    /// 上一条收到的快照，面板关闭期间会先缓存在这里，打开面板时补齐。
+    @Published public private(set) var lastReceivedPacket: InkSyncPacket?
+
+    /// 用于「反向同步」的单调递增版本号（Mac 端发出的快照）。
+    private var outgoingRevision: UInt64 = 0
+
+    /// 正在把远端笔迹落到画布时为 true；此时本地变更不回发，避免回声环。
+    private var applyingRemote = false
+
     private var lastReceiveAt = Date.distantPast
 
     private override init() {
@@ -45,7 +56,6 @@ public final class InkSyncService: NSObject, ObservableObject {
         advertiser.startAdvertisingPeer()
         status = "正在等待 iPad 连接"
         Self.log("开始广播 \(Self.serviceType)，本机名 \(peerID.displayName)")
-        // 15 秒还没连上就给一句可执行提示（绝大多数情况是 iPad 端没打开 / 网络不通）。
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 15_000_000_000)
             guard self.connectedPeerName == nil else { return }
@@ -58,13 +68,15 @@ public final class InkSyncService: NSObject, ObservableObject {
         advertiser?.stopAdvertisingPeer()
         session?.disconnect()
         connectedPeerName = nil
-        lastReceiveAt = .distantPast   // 重新连上后第一帧必须立刻生效
+        lastReceiveAt = .distantPast
         status = "未连接"
     }
 
+    /// Mac 端本地笔迹有变动时调用：把整张图画发给 iPad。
     public func sendCurrent(_ strokes: [Stroke]) {
-        guard let session, !session.connectedPeers.isEmpty,
-              let data = try? JSONEncoder().encode(InkSyncPacket(strokes: strokes)) else { return }
+        guard !applyingRemote,
+              let session, !session.connectedPeers.isEmpty,
+              let data = try? packet(kind: .drawing, strokes: strokes) else { return }
         do {
             try session.send(data, toPeers: session.connectedPeers, with: .reliable)
         } catch {
@@ -72,21 +84,55 @@ public final class InkSyncService: NSObject, ObservableObject {
         }
     }
 
-    /// 解析并派发一帧同步数据。抽成独立方法，测试可以直接喂字节，不必真的联网。
-    /// - Parameter throttled: 真机上 PencilKit 会高频发帧，这里限到 30 帧/秒。
+    /// 清空笔迹也同步过去。
+    public func sendClear() {
+        guard let session, !session.connectedPeers.isEmpty,
+              let data = try? packet(kind: .clear, strokes: []) else { return }
+        do {
+            try session.send(data, toPeers: session.connectedPeers, with: .reliable)
+        } catch {
+            status = "同步失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 把远端快照缓存起来：面板打开后会自动消费并铺到画布。
+    public func buffer(_ packet: InkSyncPacket) {
+        lastReceivedPacket = packet
+        status = "有新笔迹待补齐：\(packet.senderID)"
+    }
+
+    /// 面板打开时调用：把缓存的笔迹交还，并从缓存里移除。
+    public func consumeBuffered() -> InkSyncPacket? {
+        defer { lastReceivedPacket = nil }
+        return lastReceivedPacket
+    }
+
+    /// 解析并派发一帧同步数据。抽成独立方法，测试可直接喂字节。
     @discardableResult
     public func ingest(_ data: Data, peerName: String? = nil, throttled: Bool = true) -> InkSyncPacket? {
         guard data.count <= 8 * 1024 * 1024,
               let packet = try? JSONDecoder().decode(InkSyncPacket.self, from: data),
               let packet = packet.validated() else { return nil }
+        // 只接收对端发来的，自己发出的不回声。
+        if packet.senderID == peerID.displayName { return nil }
         if throttled {
             guard Date().timeIntervalSince(lastReceiveAt) >= 1.0 / 30.0 else { return nil }
         }
         lastReceiveAt = Date()
-        Self.log("收到第 \(packet.revision) 帧：\(packet.strokes.count) 笔（来自 \(packet.senderID)）")
+        lastReceivedPacket = packet
         onStrokes?(packet.kind == .clear ? [] : packet.strokes)
         if let peerName { status = "接收中：\(peerName)" }
+        Self.log("收到第 \(packet.revision) 帧：\(packet.strokes.count) 笔（来自 \(packet.senderID)）")
         return packet
+    }
+
+    private func packet(kind: InkSyncPacket.Kind, strokes: [Stroke]) throws -> Data {
+        outgoingRevision &+= 1
+        return try JSONEncoder().encode(InkSyncPacket(kind: kind,
+                                                      revision: outgoingRevision,
+                                                      senderID: peerID.displayName,
+                                                      pageNumber: 0,
+                                                      strokes: strokes))
     }
 
     private func configure() {

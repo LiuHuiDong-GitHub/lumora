@@ -122,9 +122,8 @@ private struct InkCompanionRootView: View {
     }
 
     private func receiveDrawing(_ packet: InkSyncPacket) {
-        guard packet.senderID != CompanionConnection.peerIdentifier,
-              packet.revision > drawingRevision else { return }
-        drawingRevision = packet.revision
+        guard packet.senderID != CompanionConnection.peerIdentifier else { return }
+        NSLog("[ink] 收到 Mac 快照：%d 笔 rev=%llu", packet.strokes.count, packet.revision)
         applyingRemoteDrawing = true
         drawing = Self.pencilDrawing(from: packet.strokes,
                                      size: canvasView?.bounds.size ?? CGSize(width: 900, height: 1200))

@@ -254,6 +254,25 @@ final class AppController: NSObject, NSApplicationDelegate {
             }
         }
 
+        // 自测钩子：LUMORA_INK_REVERSE_TEST=1 时，连上 iPad 后反向推一帧笔迹。
+        if ProcessInfo.processInfo.environment["LUMORA_INK_REVERSE_TEST"] != nil {
+            Task { @MainActor in
+                for _ in 0..<40 {
+                    if LumoraUI.InkSyncService.shared.connectedPeerName != nil { break }
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+                guard LumoraUI.InkSyncService.shared.connectedPeerName != nil else {
+                    LumoraUI.InkSyncService.log("反向测试：没有设备连接")
+                    return
+                }
+                let strokes = [LumoraCore.Stroke(
+                    points: [LumoraCore.Point(x: 0.2, y: 0.25), LumoraCore.Point(x: 0.7, y: 0.6)],
+                    colorHex: "#34C759", lineWidth: 3)]
+                LumoraUI.InkSyncService.shared.sendCurrent(strokes)
+                LumoraUI.InkSyncService.log("反向测试：已向 iPad 推送 1 笔")
+            }
+        }
+
         // 体检钩子：LUMORA_MENU_PROBE=1 时打开一次菜单，确认系统是否注入设备子菜单。
         if ProcessInfo.processInfo.environment["LUMORA_MENU_PROBE"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
