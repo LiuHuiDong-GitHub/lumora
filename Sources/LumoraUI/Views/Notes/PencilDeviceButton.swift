@@ -4,43 +4,46 @@ import AppKit
 #endif
 import LumoraCore
 
-/// 手稿区底部居中的「连接画笔设备」按钮 —— 与 macOS 自带图片编辑器一致：
-/// 点开后是「从 iPhone 或 iPad 添加」（系统连续互通会列出附近的 iPad / iPhone：
-/// 速绘 / 拍照 / 扫描），并把结果通过响应链交给 `NSServicesMenuRequestor`。
+/// 手稿区底部居中的「连接 iPad / iPhone 画笔」按钮 —— 风格与 macOS
+/// 图片编辑器/快速查看里的标注按钮一致（铅笔圆标 + 下拉箭头）。
 ///
-/// 关键点（以前连不上设备的原因）：连续互通只会注入到 **target 为 nil、动作是
-/// `readSelection(from:ofType:)`、且响应链上真的有实现者** 的菜单项。之前把
-/// target 设成了菜单对象本身（不在响应链里），系统就不会填设备列表。
+/// 点开后系统会把「编辑」菜单里常驻的「从 iPhone 或 iPad 添加」一项
+/// 换成附近设备的子菜单（速绘 / 拍照 / 扫描文档）；选设备并完成后，
+/// 带笔迹的图片通过响应链回传到本 Mac 的 `NSServicesMenuRequestor`
+///（`AppController`），直接铺进手稿画布。
+///
+/// 实现依据（与第三方 App 无法调用系统「Annotate on iOS Device」Markup
+/// 私有框架不同，这是 Apple 对第三方 App 开放的等效通道）：
+///   1. 菜单项带 `identifier = NSMenuItem.importFromDeviceIdentifier`
+///      —— AppKit 头文件注明这是 Continuity Camera 菜单项，系统才会注入设备；
+///   2. `target = nil`，动作 `readSelectionFromPasteboard:ofType:` —— 走响应链，
+///      系统才把子菜单换成附近设备；
+///   3. 响应链上常驻实现 `NSServicesMenuRequestor` 的对象（AppController），
+///      系统才会把回传图片交给 App。
+///
+/// 实时压感手写：在 Mac 屏幕上开启 Sidecar（控制中心 → 显示器 → iPad），
+/// 将本画布窗口移到 iPad 上，即可用 Apple Pencil 直接在画布上书写，
+/// 压感粗细实时跟随；无需额外安装任何 iOS 软件。
 public struct PencilDeviceButton: View {
     @ObservedObject private var l10n = L10n.shared
-    private let connectionStatus: String?
-    private let onConnectLiveInk: (() -> Void)?
     private let onSketch: (Data) -> Void
 
-    public init(connectionStatus: String? = nil,
-                onConnectLiveInk: (() -> Void)? = nil,
-                onSketch: @escaping (Data) -> Void) {
-        self.connectionStatus = connectionStatus
-        self.onConnectLiveInk = onConnectLiveInk
+    public init(onSketch: @escaping (Data) -> Void) {
         self.onSketch = onSketch
     }
 
     public var body: some View {
         Button {
-            if let onConnectLiveInk {
-                onConnectLiveInk()
-            } else {
-                #if canImport(AppKit)
-                PencilDeviceMenu.shared.present(onSketch: onSketch)
-                #endif
-            }
+            #if canImport(AppKit)
+            PencilDeviceMenu.shared.present(onSketch: onSketch)
+            #endif
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "pencil.and.outline")
                     .font(.system(size: 11, weight: .semibold))
-                Text(connectionStatus ?? l10n.t("连接画笔设备"))
+                Text(l10n.t("连接 iPad / iPhone"))
                     .font(.system(size: 11.5, weight: .medium))
-                Image(systemName: connectionStatus == nil ? "chevron.down" : "antenna.radiowaves.left.and.right")
+                Image(systemName: "chevron.down")
                     .font(.system(size: 8, weight: .semibold))
                     .foregroundStyle(.secondary)
             }
@@ -53,271 +56,27 @@ public struct PencilDeviceButton: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .help(l10n.t("用 iPad / iPhone 连续互通速绘，或用 Sidecar 手写，或本机鼠标拖拽"))
+        .help(l10n.t("用系统连续互通从 iPhone / iPad 插入速绘 / 拍照 / 扫描，铺进手稿画布；\n实时压感手写请开启 Sidecar，将本窗口移到 iPad 上直接用 Apple Pencil 书写"))
     }
 }
 
 #if canImport(AppKit)
 import AppKit
 
-/// 主菜单常驻器（见 `PencilDeviceMenu.startMainMenuInstaller()`）。
+/// 连续互通画笔菜单：菜单项由系统在显示时替换成附近设备子菜单。
 @MainActor
-public final class ContinuityMenuInstaller: NSObject, NSMenuDelegate {
-    public static let shared = ContinuityMenuInstaller()
-
-    private var observers: [NSObjectProtocol] = []
-    static var debugLogging = ProcessInfo.processInfo.environment["LUMORA_MENU_DEBUG"] != nil
-
-    static func log(_ message: String) {
-        guard debugLogging else { return }
-        let line = "[continuity] " + message + "\n"
-        FileHandle.standardError.write(Data(line.utf8))
-        // 用 LaunchServices 启动时拿不到 stderr，同时写一份到 /tmp 方便核查。
-        let url = URL(fileURLWithPath: "/tmp/lumora_continuity.log")
-        if let handle = try? FileHandle(forWritingTo: url) {
-            handle.seekToEndOfFile()
-            handle.write(Data(line.utf8))
-            try? handle.close()
-        } else {
-            try? Data(line.utf8).write(to: url)
-        }
-    }
-    private var isInstalling = false
-    private var needsRetry = false
-    private var started = false
-
-    public func start() {
-        guard !started else { return }
-        started = true
-
-        let center = NotificationCenter.default
-        // SwiftUI 重建主菜单时会增删菜单项 —— 这是最可靠的“重建完毕”信号。
-        observers.append(center.addObserver(forName: NSMenu.didAddItemNotification,
-                                            object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.scheduleInstall() }
-        })
-        observers.append(center.addObserver(forName: NSApplication.didBecomeActiveNotification,
-                                            object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.scheduleInstall() }
-        })
-        observers.append(center.addObserver(forName: NSApplication.didUpdateNotification,
-                                            object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.scheduleInstall() }
-        })
-        scheduleInstall()
-    }
-
-    func scheduleInstall() {
-        guard !isInstalling else { needsRetry = true; return }
-        isInstalling = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.isInstalling = false
-            self.installNow()
-            if self.needsRetry {
-                self.needsRetry = false
-                self.scheduleInstall()
-            }
-        }
-    }
-
-    private func installNow() {
-        guard let mainMenu = NSApp?.mainMenu else {
-            Self.log("主菜单还没建好，稍后重试")
-            return
-        }
-        // 菜单结构是别人的，我们只补一项；顺便把自己挂成代理，显示前再兜一次。
-        if mainMenu.delegate !== self { mainMenu.delegate = self }
-        if let item = ensureContinuityItem(in: mainMenu) {
-            let host = mainMenu.items.first { $0.submenu?.items.contains(item) == true }?.title ?? "顶级"
-            Self.log("已把「\(item.title)」装进主菜单（\(host)），设备子菜单：\(item.submenu == nil ? "未注入" : "已注入")")
-        }
-    }
-
-    public func menuNeedsUpdate(_ menu: NSMenu) {
-        guard let item = ensureContinuityItem(in: menu) else { return }
-        Self.log("主菜单将要显示，设备子菜单：\(item.submenu == nil ? "未注入" : "已注入")")
-    }
-
-    /// 幂等：主菜单里没有那一项就补上（优先「编辑」菜单，其次「文件」）。
-    @discardableResult
-    func ensureContinuityItem(in mainMenu: NSMenu) -> NSMenuItem? {
-        if let existing = Self.findContinuityItem(in: mainMenu) {
-            Self.dedupeContinuityItems(in: mainMenu)
-            if existing.title.hasPrefix("<<") || existing.title.isEmpty {
-                existing.title = PencilDeviceMenu.continuityTitle
-            }
-            return existing
-        }
-
-        // identifier + target=nil 都齐了，系统才会把它换成设备子菜单。
-        let item = PencilDeviceMenu.makeContinuityItem()
-
-        // 系统接管可能留下 `<<Import From Device - unlocalized>>` 这种占位标题。
-        defer {
-            if let found = Self.findContinuityItem(in: mainMenu), found.title.hasPrefix("<<") {
-                found.title = PencilDeviceMenu.continuityTitle
-            }
-        }
-
-        for title in ["编辑", "Edit", "文件", "File"] {
-            if let host = mainMenu.items.first(where: { $0.title == title }), let submenu = host.submenu {
-                submenu.addItem(.separator())
-                submenu.addItem(item)
-                return item
-            }
-        }
-        mainMenu.addItem(item)
-        return item
-    }
-
-    /// 主菜单里被系统接管的那一项的设备子菜单（系统只往菜单栏的菜单里注入，
-    /// 手稿里的弹窗拿不到，所以这里借过来用）。
-    /// 测试用：直接注入一份「系统设备列表」，不必真的去开菜单栏。
-    public var debugOverrideSystemSubmenu: NSMenu?
-
-    public func systemDeviceSubmenu() -> NSMenu? {
-        if let debugOverrideSystemSubmenu { return debugOverrideSystemSubmenu }
-        guard let mainMenu = NSApp?.mainMenu,
-              let item = Self.findContinuityItem(in: mainMenu),
-              let submenu = item.submenu, !submenu.items.isEmpty else { return nil }
-        return submenu
-    }
-
-    /// 同一菜单里如果既有系统接管的项、又有我们补的项，只保留系统那份
-    /// （带设备子菜单的那个），免得出现一个点了没反应的“死”菜单项。
-    static func dedupeContinuityItems(in mainMenu: NSMenu) {
-        func prune(_ menu: NSMenu) {
-            let family = menu.items.filter { isContinuityChild($0) }
-            if family.count > 1 {
-                let keeper = family.first { $0.submenu != nil } ?? family[0]
-                for item in family where item !== keeper {
-                    menu.removeItem(item)
-                }
-            }
-            for item in menu.items { if let sub = item.submenu { prune(sub) } }
-        }
-        prune(mainMenu)
-    }
-
-    /// 体检：把「编辑」菜单里所有项（标题 / identifier / action / 是否有子菜单）打出来，
-    /// 用来确认系统有没有注入、以及我们有没有重复添加。
-    public func dumpMainMenu() {
-        guard let mainMenu = NSApp?.mainMenu else { Self.log("dump：没有主菜单"); return }
-        for top in mainMenu.items {
-            guard let sub = top.submenu else { continue }
-            let hasDevice = sub.items.contains { Self.isContinuityChild($0) }
-            if !hasDevice { continue }
-            Self.log("dump：\(top.title) 菜单")
-            for item in sub.items {
-                let injected = item.submenu.map { "子菜单(\($0.items.count))" } ?? "-"
-                Self.log("  · 「\(item.title)」id=\(item.identifier?.rawValue ?? "nil") "
-                         + "action=\(item.action.map(NSStringFromSelector) ?? "nil") \(injected)")
-            }
-        }
-    }
-
-    /// 体检：真的把菜单打开一次，看系统有没有把那一项换成设备子菜单。
-    /// （选单注入只发生在菜单「显示」时，安装时看不到。）
-    public func probeSystemInjection(attempt: Int = 0) {
-        guard let mainMenu = NSApp?.mainMenu,
-              let item = Self.findContinuityItem(in: mainMenu),
-              let host = mainMenu.items.first(where: { $0.submenu?.items.contains(item) == true }),
-              let menu = host.submenu else {
-            Self.log("体检：主菜单里找不到该项")
-            return
-        }
-
-        NSApp?.activate(ignoringOtherApps: true)
-        if NSApp?.keyWindow == nil, attempt < 20 {
-            NSApp?.windows.first(where: { $0.isVisible })?.makeKeyAndOrderFront(nil)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                self.probeSystemInjection(attempt: attempt + 1)
-            }
-            return
-        }
-
-        let handler = NSApp?.target(forAction: PencilDeviceMenu.continuityAction, to: nil, from: nil)
-        Self.log("体检开始：响应链处理者=" + (handler.map { String(describing: type(of: $0)) } ?? "nil")
-                 + "；关键窗口=" + ((NSApp?.keyWindow != nil) ? "有" : "无")
-                 + "；identifier=" + (item.identifier?.rawValue ?? "nil")
-                 + "；App 是否前台=\(NSApp?.isActive == true ? "是" : "否")")
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            let injected = item.submenu
-            Self.log("体检结果：设备子菜单 \(injected == nil ? "未注入" : "已注入")"
-                     + (injected.map { "（\($0.items.map(\.title).joined(separator: " / "))）" } ?? ""))
-            menu.cancelTracking()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                Self.log("关闭后复查：设备子菜单 \(item.submenu == nil ? "未注入" : "已注入")"
-                         + "；可用=\(item.isEnabled)")
-            }
-        }
-        menu.popUp(positioning: nil, at: NSPoint(x: 120, y: 120), in: NSApp?.keyWindow?.contentView)
-    }
-
-    /// 系统接管后会**改名、甚至换掉 action**（换成 `readSelectionFromPasteboard:`），
-    /// 所以识别一项要看多个特征；但只看「这一项」，绝不能把它所在的父菜单算进来
-    /// （否则整个「编辑」菜单都会被当成连续互通项）。
-    static func isContinuityChild(_ item: NSMenuItem) -> Bool {
-        if item.identifier == NSMenuItem.importFromDeviceIdentifier { return true }
-        if item.action == PencilDeviceMenu.continuityAction { return true }
-        if let action = item.action,
-           NSStringFromSelector(action) == "readSelectionFromPasteboard:" { return true }
-        let title = item.title.lowercased()
-        return title.contains("iphone") || title.contains("ipad")
-    }
-
-    static func findContinuityItem(in menu: NSMenu) -> NSMenuItem? {
-        for item in menu.items {
-            if isContinuityChild(item) { return item }
-            if let submenu = item.submenu, let found = findContinuityItem(in: submenu) {
-                return found
-            }
-        }
-        return nil
-    }
-
-
-}
-
-/// 只用来取到系统要求的选择器 `readSelectionFromPasteboard:ofType:`，
-/// 让 `#selector` 在编译期就校验协议方法名。
-final class ContinuitySelectorAnchor: NSObject, NSServicesMenuRequestor {
-    /// 必须显式绑定 ObjC 选择器：Swift 默认会生成 `readSelectionFrom:ofType:`，
-    /// 而系统（连续互通）认的是 `readSelectionFromPasteboard:ofType:`。
-    @objc(readSelectionFromPasteboard:ofType:)
-    func readSelection(from pboard: NSPasteboard,
-                       ofType type: NSPasteboard.PasteboardType) -> Bool { false }
-}
-
-/// 连续互通画笔菜单：所有「设备」通路都在这里。
-///
-/// 1. **从 iPhone 或 iPad 添加** —— 系统菜单项（target = nil，走响应链，
-///    动作 `readSelection(from:ofType:)`）。macOS 会把这一项换成附近设备的
-///    子菜单（速绘 / 拍照 / 扫描），结果交给实现 `NSServicesMenuRequestor`
-///    的响应者（这里是 AppController，它常驻响应链末端）。
-/// 2. **从剪贴板粘贴速绘** —— 通用剪贴板（在 iPhone/iPad 上「拷贝」图像）。
-/// 3. **从文件导入速绘…** —— 隔空投送 / 文件 App 的兜底。
-/// 4. **iPad 边栏（Sidecar）实时手写** —— 直接在手稿区写，笔迹实时出现。
-@MainActor
-public final class PencilDeviceMenu: NSObject, NSMenuDelegate {
-    /// 是否是本 App 造的连续互通项（弹窗里用）。
-    static func isContinuityMenuItem(_ item: NSMenuItem) -> Bool {
-        item.action == continuityAction || item.identifier == NSMenuItem.importFromDeviceIdentifier
-    }
-
+public final class PencilDeviceMenu: NSObject {
     public static let shared = PencilDeviceMenu()
 
     /// 菜单项标题（系统会用设备子菜单替换它）。
     public static let continuityTitle = "从 iPhone 或 iPad 添加"
-    /// 系统识别的动作选择器（编译期校验，不手写字符串）。
+    /// 系统识别的动作选择器：`readSelectionFromPasteboard:ofType:`。
     public static let continuityAction = #selector(ContinuitySelectorAnchor.readSelection(from:ofType:))
 
     /// 造一个「连续互通」菜单项。两件事缺一不可：
     /// 1. `identifier = NSMenuItem.importFromDeviceIdentifier`
-    ///    （AppKit 里注明 `// Continuity Camera menu item.`，系统靠它认这一项）；
-    /// 2. `target = nil` + 系统动作名，走响应链交给 `NSServicesMenuRequestor`。
+    ///    （AppKit 头文件注明这是 Continuity Camera 菜单项，系统靠它认这一项）；
+    /// 2. `target = nil`，走响应链，系统才会把它换成设备子菜单。
     public static func makeContinuityItem() -> NSMenuItem {
         let item = NSMenuItem(title: continuityTitle, action: continuityAction, keyEquivalent: "")
         item.identifier = NSMenuItem.importFromDeviceIdentifier
@@ -329,15 +88,13 @@ public final class PencilDeviceMenu: NSObject, NSMenuDelegate {
     private var onSketch: ((Data) -> Void)?
     private var importPanel: NSOpenPanel?
 
-    // MARK: 构建菜单
+    // MARK: 构建菜单（点开「连接 iPad / iPhone」时弹出）
 
-    /// 「连接画笔设备」按钮弹出的菜单。
     public func makeMenu() -> NSMenu {
         let menu = NSMenu(title: "画笔设备")
-        menu.delegate = self
         menu.autoenablesItems = false
 
-        // 1) 系统项：带连续互通 identifier，macOS 会把这一项换成附近设备子菜单。
+        // 1) 系统项：系统会在显示时把它换成附近设备子菜单。
         menu.addItem(Self.makeContinuityItem())
 
         menu.addItem(.separator())
@@ -360,90 +117,40 @@ public final class PencilDeviceMenu: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         // 4) Sidecar：真正实时的 iPad + Apple Pencil 手写。
-        let sidecar = NSMenuItem(title: "用 iPad 边栏（Sidecar）实时手写…",
+        let sidecar = NSMenuItem(title: "用 iPad 边栏实时手写（Sidecar）…",
                                  action: #selector(showSidecarHelp),
                                  keyEquivalent: "")
         sidecar.target = self
         menu.addItem(sidecar)
 
-        let diagnose = NSMenuItem(title: "连不上设备？查看排查步骤…",
-                                  action: #selector(showTroubleshooting),
-                                  keyEquivalent: "")
-        diagnose.target = self
-        menu.addItem(diagnose)
-
         return menu
-    }
-
-    // MARK: 菜单显示时检查系统注入
-
-    /// 系统会在菜单显示前把「从 iPhone 或 iPad 添加」换成设备子菜单。
-    /// 如果没换（附近没有设备 / 系统不给注入），在这里补一条说明，
-    /// 用户就知道不是点坏了。
-    public func menuNeedsUpdate(_ menu: NSMenu) {
-        guard let continuity = menu.items.first(where: { Self.isContinuityMenuItem($0) }) else { return }
-        // 弹窗如果没被系统注入，就把「编辑」菜单里系统给的设备列表复制过来，
-        // 这样点「连接画笔设备」也能直接看到附近设备（和图片编辑器一样）。
-        if continuity.submenu == nil,
-           let systemSubmenu = ContinuityMenuInstaller.shared.systemDeviceSubmenu() {
-            let mirrored = NSMenu(title: continuity.title)
-            for item in systemSubmenu.items {
-                if let copy = item.copy() as? NSMenuItem { mirrored.addItem(copy) }
-            }
-            if !mirrored.items.isEmpty { continuity.submenu = mirrored }
-        }
-        let injected = continuity.submenu != nil
-        ContinuityMenuInstaller.log("弹窗显示，设备子菜单：\(injected ? "已注入" : "未注入")")
-        let hintTitle = "系统还没给设备列表：先打开菜单栏「编辑 ▸ 从 iPhone 或 iPad 添加」一次"
-        if !injected {
-            if !menu.items.contains(where: { $0.title == hintTitle }) {
-                let hint = NSMenuItem(title: hintTitle, action: nil, keyEquivalent: "")
-                hint.isEnabled = false
-                if let index = menu.items.firstIndex(of: continuity) {
-                    menu.insertItem(hint, at: index + 1)
-                }
-            }
-        } else {
-            menu.items.removeAll { $0.title == hintTitle }
-        }
-    }
-
-    /// 在主菜单（编辑菜单之后）常驻一项，这是系统文档推荐的接法：
-    /// macOS 会在显示菜单时把它替换成「从 iPhone 或 iPad 添加 ▸ 设备」。
-    public static func installInMainMenu(_ mainMenu: NSMenu? = NSApp?.mainMenu) {
-        guard let mainMenu else { return }
-        ContinuityMenuInstaller.shared.ensureContinuityItem(in: mainMenu)
-    }
-
-    /// 主菜单常驻器：SwiftUI 会频繁重建 `NSApp.mainMenu`（.commands 里的状态一变
-    /// 就重建），一次性注入会被冲掉 —— 之前的「看不到设备列表」就是这么来的。
-    /// 这里监听菜单变化 + App 激活，缺了就补，并把自身挂成主菜单代理，
-    /// 保证菜单显示前一定存在那一项。
-    public static func startMainMenuInstaller() {
-        ContinuityMenuInstaller.shared.start()
-    }
-
-    static func menuContainsContinuityItem(_ menu: NSMenu) -> Bool {
-        for item in menu.items {
-            if item.action == continuityAction { return true }
-            if let sub = item.submenu, menuContainsContinuityItem(sub) { return true }
-        }
-        return false
     }
 
     // MARK: 弹出
 
+    /// 把系统「编辑」菜单在鼠标位置弹出来：连续互通项就在里面，
+    /// macOS 显示菜单时会把附近设备（iPad / iPhone）填进它的子菜单。
     public func present(onSketch: @escaping (Data) -> Void) {
         self.onSketch = onSketch
-        // 菜单显示时刷新一次（系统会在这时把第一项换成设备子菜单）。
-        let menu = makeMenu()
+        // 确保「编辑」菜单里有那一项（SwiftUI 会重建菜单）。
+        ContinuityMenuInstaller.shared.ensureContinuityItem()
+
+        NSApp.activate(ignoringOtherApps: true)
+        let target = NSApp.mainMenu?.item(withTitle: "编辑")?.submenu
+            ?? NSApp.mainMenu?.item(withTitle: "Edit")?.submenu
+            ?? makeMenu()
         let location = NSEvent.mouseLocation
         if let window = NSApp.keyWindow ?? NSApp.mainWindow, let view = window.contentView {
             let inWindow = window.convertPoint(fromScreen: location)
-            menu.popUp(positioning: nil, at: view.convert(inWindow, from: nil), in: view)
+            target.popUp(positioning: nil, at: view.convert(inWindow, from: nil), in: view)
         } else {
-            menu.popUp(positioning: nil, at: location, in: nil)
+            target.popUp(positioning: nil, at: location, in: nil)
         }
+    }
+
+    /// 兜底菜单：系统没给设备列表时也能干活（粘贴 / 导入 / Sidecar）。
+    @objc func popUpFallbackMenu() {
+        makeMenu().popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
 
     // MARK: 兜底通路
@@ -485,25 +192,10 @@ public final class PencilDeviceMenu: NSObject, NSMenuDelegate {
         alert(message: "在 iPad 上实时手写",
               info: """
               1. iPad 与 Mac 登录同一 Apple ID，打开 Wi-Fi 与蓝牙。
-              2. Mac 菜单栏「控制中心 ▸ 屏幕镜像 / 显示器 ▸ 添加显示器 ▸ 你的 iPad」（Sidecar）。
-              3. 在 iPad 上用 Apple Pencil 直接在手稿区写 —— 笔迹会实时出现在这笔记录里，
-                 压感粗细也会跟着变。
+              2. Mac 菜单栏「控制中心 ▸ 显示器 ▸ 添加显示器 ▸ 你的 iPad」（Sidecar）。
+              3. 把本手稿窗口移到 iPad 画面上，用 Apple Pencil 直接在画布上书写，
+                 压感粗细实时跟随；无需额外安装任何 iOS 软件。
               4. 若只是偶尔速绘，用「从 iPhone 或 iPad 添加」并把设备拿起来画完点完成。
-              """)
-    }
-
-    @objc func showTroubleshooting() {
-        alert(message: "「从 iPhone 或 iPad 添加」里没有设备？",
-              info: """
-              连续互通由 macOS 系统提供，需要同时满足：
-              1. iPhone / iPad 与 Mac 登录**同一个 Apple ID**；
-              2. 两端都打开 **Wi‑Fi + 蓝牙**（不需要连同一个网络），并且彼此在附近；
-              3. iPhone / iPad 打开「接力」（设置 ▸ 通用 ▸ 隔空播放与接力 ▸ 接力）；
-              4. 设备已解锁、屏幕亮着；Mac 的「允许在这台 Mac 和 iCloud 设备之间使用 Handoff」已勾选；
-              5. Lumora 需要以正常的 .app 形式运行（不是命令行裸跑），且首次使用把手绘设备靠近 Mac。
-              仍然不行时，用下面两条不依赖系统的通路：
-              · 在 iPhone / iPad 上把速绘或截图「拷贝」，回到手稿区按 ⌘V；
-              · 用隔空投送把图片发到 Mac，直接拖进手稿画布。
               """)
     }
 
@@ -517,7 +209,7 @@ public final class PencilDeviceMenu: NSObject, NSMenuDelegate {
 
     // MARK: 数据
 
-    /// 从剪贴板取图像（PNG / TIFF / HEIC 皆可），并归一化成 PNG。
+    /// 从剪贴板取图像（PNG / TIFF / HEIC / JPEG / GIF 均可），并归一化成 PNG。
     static func imageData(from pasteboard: NSPasteboard) -> Data? {
         let candidates: [NSPasteboard.PasteboardType] = [
             .png, .tiff,
@@ -530,7 +222,6 @@ public final class PencilDeviceMenu: NSObject, NSMenuDelegate {
                 return pngData(from: data)
             }
         }
-        // 通用剪贴板里也可能只有「图片对象」而不是原始数据。
         if let image = NSImage(pasteboard: pasteboard),
            let tiff = image.tiffRepresentation {
             return pngData(from: tiff)
@@ -550,4 +241,121 @@ public final class PencilDeviceMenu: NSObject, NSMenuDelegate {
         onSketch?(Self.pngData(from: data))
     }
 }
+
+/// 主菜单常驻器：SwiftUI 会频繁重建 `NSApp.mainMenu`，一次性注入会被冲掉，
+/// 这里在弹出时保证「编辑」菜单里一定有连续互通项。
+@MainActor
+public final class ContinuityMenuInstaller: NSObject {
+    public static let shared = ContinuityMenuInstaller()
+
+
+    /// 系统接管后会改名、甚至换掉 action，所以识别一项要看多个特征；
+    /// 但只看「这一项」，绝不能把所在父菜单算进来。
+    public static func isContinuityChild(_ item: NSMenuItem) -> Bool {
+        if item.identifier == NSMenuItem.importFromDeviceIdentifier { return true }
+        if item.action == PencilDeviceMenu.continuityAction { return true }
+        if let action = item.action,
+           NSStringFromSelector(action) == "readSelectionFromPasteboard:" { return true }
+        let title = item.title.lowercased()
+        return title.contains("iphone") || title.contains("ipad")
+    }
+
+    /// 查找某菜单树里的连续互通项（按 identifier / action 双特征识别）。
+    public static func findContinuityItem(in menu: NSMenu) -> NSMenuItem? {
+        for item in menu.items {
+            if isContinuityChild(item) { return item }
+            if let submenu = item.submenu, let found = findContinuityItem(in: submenu) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    /// 某菜单里是否包含连续互通项。
+    public static func menuContainsContinuityItem(_ menu: NSMenu) -> Bool {
+        findContinuityItem(in: menu) != nil
+    }
+
+    private var observers: [NSObjectProtocol] = []
+
+    /// 启动常驻器：SwiftUI 会频繁重建 NSApp.mainMenu，每次重建后都要补回连续互通项。
+    public func start() {
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: NSMenu.didAddItemNotification,
+                                            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.ensureContinuityItem() }
+        })
+        observers.append(center.addObserver(forName: NSApplication.didUpdateNotification,
+                                            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.ensureContinuityItem() }
+        })
+        observers.append(center.addObserver(forName: NSApplication.didBecomeActiveNotification,
+                                            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.ensureContinuityItem() }
+        })
+        ensureContinuityItem()
+    }
+
+    /// 幂等：确保某个菜单（或整棵主菜单）里有连续互通项，并把它挂上菜单代理。
+    @discardableResult
+    public static func ensureContinuityItem(in menu: NSMenu) -> NSMenuItem {
+        // 目标菜单本身就是「编辑」：直接补在末尾。
+        if let existing = menu.items.first(where: { isContinuityChild($0) }) {
+            if menu.delegate !== ContinuityMenuHook.hook { menu.delegate = ContinuityMenuHook.hook }
+            return existing
+        }
+        if menu.title == "编辑" || menu.title == "Edit" {
+            menu.addItem(.separator())
+            let item = PencilDeviceMenu.makeContinuityItem()
+            menu.addItem(item)
+            if menu.delegate !== ContinuityMenuHook.hook { menu.delegate = ContinuityMenuHook.hook }
+            return item
+        }
+        // 主菜单：找到「编辑」子菜单补进去。
+        for title in ["编辑", "Edit"] {
+            if let host = menu.items.first(where: { $0.title == title }), let submenu = host.submenu {
+                return ensureContinuityItem(in: submenu)
+            }
+        }
+        let item = PencilDeviceMenu.makeContinuityItem()
+        menu.addItem(item)
+        return item
+    }
+
+    /// 防止「加项 → 触发菜单刷新 → 再加项」的递归。
+    private var isEnsuring = false
+    func withoutRetrigger(_ body: () -> Void) {
+        guard !isEnsuring else { return }
+        isEnsuring = true
+        body()
+        isEnsuring = false
+    }
+
+    public func ensureContinuityItem(in mainMenu: NSMenu? = NSApp?.mainMenu) {
+        guard let mainMenu else { return }
+        withoutRetrigger { _ = Self.ensureContinuityItem(in: mainMenu) }
+    }
+}
+
+/// NSMenu 的代理协议是非隔离的，而常驻器是 @MainActor —— 用这个薄壳把它们接起来。
+final class ContinuityMenuHook: NSObject, NSMenuDelegate {
+    static let hook = ContinuityMenuHook()
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        MainActor.assumeIsolated {
+            _ = ContinuityMenuInstaller.ensureContinuityItem(in: menu)
+        }
+    }
+}
+
+/// 只用来取到系统要求的选择器 `readSelectionFromPasteboard:ofType:`，
+/// 让 `#selector` 在编译期就校验协议方法名。
+final class ContinuitySelectorAnchor: NSObject, NSServicesMenuRequestor {
+    /// 必须显式绑定 ObjC 选择器：Swift 默认会生成 `readSelectionFrom:ofType:`，
+    /// 而系统（连续互通）认的是 `readSelectionFromPasteboard:ofType:`。
+    @objc(readSelectionFromPasteboard:ofType:)
+    func readSelection(from pboard: NSPasteboard,
+                       ofType type: NSPasteboard.PasteboardType) -> Bool { false }
+}
+
 #endif

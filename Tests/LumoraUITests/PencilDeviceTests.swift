@@ -70,14 +70,14 @@ final class PencilDeviceTests: XCTestCase {
         edit.submenu = NSMenu(title: "编辑")
         mainMenu.addItem(edit)
 
-        PencilDeviceMenu.installInMainMenu(mainMenu)
-        PencilDeviceMenu.installInMainMenu(mainMenu)   // 再调用一次不应重复添加
+        ContinuityMenuInstaller.shared.ensureContinuityItem(in: mainMenu)
+        ContinuityMenuInstaller.shared.ensureContinuityItem(in: mainMenu)   // 幂等：不重复添加
 
         let editItems = edit.submenu?.items ?? []
         let continuity = editItems.filter { $0.action == PencilDeviceMenu.continuityAction }
         XCTAssertEqual(continuity.count, 1, "主菜单里应只有一项连续互通项")
         XCTAssertNil(continuity.first?.target, "主菜单项同样必须走响应链")
-        XCTAssertTrue(PencilDeviceMenu.menuContainsContinuityItem(mainMenu))
+        XCTAssertTrue(ContinuityMenuInstaller.menuContainsContinuityItem(mainMenu))
     }
 
     /// SwiftUI 会频繁重建主菜单（.commands 里的状态一变就重建），一次性注入会被冲掉。
@@ -110,67 +110,6 @@ final class PencilDeviceTests: XCTestCase {
         let count = rebuilt.items.flatMap { [$0] + ($0.submenu?.items ?? []) }
             .filter { $0.action == PencilDeviceMenu.continuityAction }.count
         XCTAssertEqual(count, 1)
-    }
-
-    /// 系统没注入设备时，弹窗里要明说（用户就不会以为按钮坏了）。
-    func testPopupMenuExplainsWhenNoDeviceSubmenuWasInjected() throws {
-        let menu = PencilDeviceMenu.shared.makeMenu()
-        let continuity = try XCTUnwrap(menu.items.first { $0.action == PencilDeviceMenu.continuityAction })
-        XCTAssertNil(continuity.submenu)
-
-        PencilDeviceMenu.shared.menuNeedsUpdate(menu)
-        let hint = menu.items.first { $0.title.contains("系统还没给设备列表") }
-        XCTAssertNotNil(hint, "系统没注入设备时应给出说明")
-        XCTAssertEqual(hint?.isEnabled, false, "说明项不可点")
-
-        // 系统注入后（有了设备子菜单），说明项要撤掉。
-        continuity.submenu = NSMenu(title: "从 iPhone 或 iPad 添加")
-        PencilDeviceMenu.shared.menuNeedsUpdate(menu)
-        XCTAssertNil(menu.items.first { $0.title.contains("系统还没给设备列表") })
-    }
-
-    func testDedupeKeepsOnlyTheSystemInjectedItem() {
-        let mainMenu = NSMenu(title: "Main")
-        let edit = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
-        edit.submenu = NSMenu(title: "Edit")
-        mainMenu.addItem(edit)
-
-        // 我们补的那一项；系统接管后会给它加上设备子菜单、并把标题换成占位串。
-        let taken = PencilDeviceMenu.makeContinuityItem()
-        taken.title = "<<Import From Device - unlocalized>>"
-        taken.submenu = NSMenu(title: "设备")
-        taken.submenu!.addItem(NSMenuItem(title: "Take Photo", action: nil, keyEquivalent: ""))
-        edit.submenu!.addItem(taken)
-        // 常驻器若没认出上面那一项，就会再补一个“死”副本 —— 正是要清掉的东西。
-        let stray = PencilDeviceMenu.makeContinuityItem()
-        edit.submenu!.addItem(stray)
-
-        ContinuityMenuInstaller.shared.ensureContinuityItem(in: mainMenu)
-
-        let family = edit.submenu!.items.filter { ContinuityMenuInstaller.isContinuityChild($0) }
-        XCTAssertEqual(family.count, 1, "只应保留一项，避免出现点了没反应的死菜单项")
-        XCTAssertNotNil(family.first?.submenu, "保留的应是系统接管、带设备列表的那一项")
-        XCTAssertEqual(family.first?.title, "从 iPhone 或 iPad 添加", "占位标题要换成人话")
-    }
-
-    func testPopupMirrorsTheSystemDeviceList() {
-        // 假设主菜单里已有系统给的设备列表：弹窗应把它复制过来。
-        let systemMenu = NSMenu(title: "系统设备")
-        systemMenu.addItem(NSMenuItem(title: "Take Photo", action: nil, keyEquivalent: ""))
-        systemMenu.addItem(NSMenuItem(title: "Scan Documents", action: nil, keyEquivalent: ""))
-        systemMenu.addItem(NSMenuItem(title: "Add Sketch", action: nil, keyEquivalent: ""))
-        ContinuityMenuInstaller.shared.debugOverrideSystemSubmenu = systemMenu
-        defer { ContinuityMenuInstaller.shared.debugOverrideSystemSubmenu = nil }
-
-        let menu = PencilDeviceMenu.shared.makeMenu()
-        PencilDeviceMenu.shared.menuNeedsUpdate(menu)
-
-        let continuity = menu.items.first { PencilDeviceMenu.isContinuityMenuItem($0) }
-        let kids = continuity?.submenu?.items.map(\.title) ?? []
-        XCTAssertEqual(kids, ["Take Photo", "Scan Documents", "Add Sketch"],
-                       "手稿里的弹窗应能看到和菜单栏一样的设备/功能列表")
-        XCTAssertNil(menu.items.first { $0.title.contains("系统还没给设备列表") },
-                     "有设备列表时不要再提示")
     }
 
     // MARK: 收到设备图像
@@ -254,7 +193,7 @@ final class PencilDeviceTests: XCTestCase {
 
     func testCommittedStrokesAreActuallyPainted() throws {
         let view = InkCanvasNSView(frame: CGRect(x: 0, y: 0, width: 200, height: 120))
-        view.apply(backdrop: nil,
+        view.apply(backdrop: nil, paper: .white,
                    strokes: [[CGPoint(x: 0.1, y: 0.2), CGPoint(x: 0.9, y: 0.8)]],
                    lineWidth: 3)
         view.layoutSubtreeIfNeeded()

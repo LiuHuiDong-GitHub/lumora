@@ -10,7 +10,6 @@ import PhotosUI
 public struct NotePanelView: View {
     @Environment(ReaderState.self) private var reader
     @ObservedObject private var l10n = L10n.shared
-    @StateObject private var inkSync = InkSyncService.shared
 
     /// Reading area size — used to clamp move/resize and centre a fresh panel.
     let bounds: CGSize
@@ -43,17 +42,16 @@ public struct NotePanelView: View {
     @State private var selectedImageItems: [PhotosPickerItem] = []
     /// 当天首次进入面板时显示一次「自动保存 / Esc 退出」占位提示。
     @State private var showFirstVisitHint = false
+    /// 手稿画布纸张：白色 / 米色（护眼），与笔迹一起保存。
+    @AppStorage("Lumora.handwritingPaper") private var paperRaw = CanvasPaper.paper.rawValue
+    private var paper: CanvasPaper { CanvasPaper(rawValue: paperRaw) ?? .paper }
+
     /// 从 iPhone / iPad 连续互通速绘拿到的底图（铺在手稿最下面）。
     @State private var inkBackdrop: Data?
     /// 鼠标停在手稿区时才露出底部居中的「连接画笔设备」按钮。
     @State private var hoveringCanvas = false
     /// 上一笔的平均压感（真机 iPad + Apple Pencil 才有）。
     @State private var lastPressure: CGFloat = 0.5
-    /// 正在把远端笔迹落到画布；此时不把同一帧再发回 iPad，避免回声环。
-    @State private var applyingRemoteStrokes = false
-    /// 跨设备实时同步的一行提示（「已连接 刘的 iPad」/「已接收 12 笔」）。
-    @State private var inkSyncNote: String?
-
     private var target: NotePanelTarget? { reader.notePanel }
 
     /// 页签存在 ReaderState 里，关掉再打开还停在同一页。
@@ -101,14 +99,6 @@ public struct NotePanelView: View {
                         if let data = reader.consumePendingInkBackdrop() {
                             inkBackdrop = data
                             flush()
-                        }
-                    }
-                    // 局域网同步：面板关闭期间收到的笔迹，打开面板时补齐。
-                    .onChange(of: reader.notePanel) { _, _ in
-                        flush()
-                        loadNote()
-                        if let packet = inkSync.consumeBuffered() {
-                            applyLiveStrokes(packet.kind == .clear ? [] : packet.strokes)
                         }
                     }
                     .onAppear {
@@ -195,14 +185,23 @@ public struct NotePanelView: View {
                     savedStrokes = []
                     currentStroke = []
                     inkBackdrop = nil
-                    inkSync.sendClear()
-                    flush(sendToPeer: false)
+                    flush()
                 }
                 .buttonStyle(.plain).font(.system(size: 11))
+
+                Button {
+                    paperRaw = paper.next.rawValue
+                    flush()
+                } label: {
+                    Image(systemName: paper == .white ? "doc.fill" : "doc.richtext")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(.plain)
+                .help(l10n.t("切换画布底色：\(paper.title)"))
             }
             // 真实笔迹层：鼠标 / 触控板 / Sidecar Apple Pencil（带压感）都能画，
             // 速绘底图铺在笔迹下面，⌘V 可直接粘图。
-            InkCanvas(backdrop: inkBackdrop,
+            InkCanvas(backdrop: inkBackdrop, paper: paper,
                       strokes: savedStrokes.map { $0.map { CGPoint(x: $0.x, y: $0.y) } },
                       lineWidth: 2,
                       onCommit: { stroke, pressure in
@@ -222,21 +221,10 @@ public struct NotePanelView: View {
             .overlay(alignment: .bottom) {
                 if hoveringCanvas || pretendHoveringCanvas {
                     VStack(spacing: 5) {
-                        PencilDeviceButton(connectionStatus: liveInkStatus) {
-                            startLiveInkSync()
-                        } onSketch: { data in
+                        PencilDeviceButton { data in
                             // 速绘到手 → 铺进手稿并立刻保存到 .lumora。
                             inkBackdrop = data
                             flush()
-                        }
-                        if let inkSyncNote {
-                            Text(inkSyncNote)
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(.regularMaterial, in: Capsule())
-                                .transition(.opacity)
                         }
                     }
                     .padding(.bottom, 10)
@@ -365,8 +353,8 @@ public struct NotePanelView: View {
         }
     }
 
-    /// Auto-save the panel draft. `sendToPeer` 控制是否把整张图画推给 iPad。
-    private func flush(sendToPeer: Bool = true) {
+    /// Auto-save the panel draft.
+    private func flush() {
         guard let target else { return }
         let ink = currentStroke.count > 1 ? savedStrokes + [currentStroke] : savedStrokes
         let inkPoints = ink.map { pts -> Stroke in
@@ -383,45 +371,6 @@ public struct NotePanelView: View {
                                imageBase64s: images.map { $0.base64EncodedString() },
                                strokes: inkPoints.isEmpty ? nil : inkPoints,
                                backdropBase64: inkBackdrop?.base64EncodedString())
-        if sendToPeer && !applyingRemoteStrokes && !inkPoints.isEmpty {
-            inkSync.sendCurrent(inkPoints)
-        }
-    }
-
-    // MARK: 跨设备实时手稿（MultipeerConnectivity）
-
-    /// 已连接时按钮上直接显示设备名。
-    private var liveInkStatus: String? {
-        inkSync.connectedPeerName.map { l10n.t("已连接") + " \($0)" }
-    }
-
-    /// 打开 iPad 端「手稿同步」后，笔迹会实时到这里；本机按钮同时保留系统连续互通。
-    private func startLiveInkSync() {
-        inkSync.start { strokes in
-            applyLiveStrokes(strokes)
-        }
-        inkSyncNote = inkSync.status
-        // 2 秒后把状态收成一行，避免长期遮挡画布。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-            if inkSync.connectedPeerName == nil, inkSyncNote == inkSync.status {
-                inkSyncNote = nil
-            }
-        }
-    }
-
-    /// iPad 端每次送来的是「整张图画」的快照：直接覆盖，天然幂等。
-    private func applyLiveStrokes(_ strokes: [Stroke]) {
-        applyingRemoteStrokes = true
-        savedStrokes = strokes.map { stroke in
-            stroke.points.map { CGPoint(x: $0.x, y: $0.y) }
-        }
-        flush(sendToPeer: false)
-        reader.flushAutosave()
-        inkSyncNote = l10n.t("手稿已同步") + " · \(strokes.count) 笔"
-        // 一帧后解除防回声标记，接下来的本地笔迹才会推回 iPad。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            applyingRemoteStrokes = false
-        }
     }
 
     private func persistFrame(_ f: NotePanelFrame) {

@@ -6,6 +6,26 @@ import LumoraCore
 
 #if canImport(AppKit)
 
+// MARK: - 手稿画布纸张的平台扩展（米色/白色）
+
+extension CanvasPaper {
+    /// 纸张填充色。
+    public var fillColor: NSColor {
+        switch self {
+        case .white:  return NSColor.white
+        case .paper:  return NSColor(srgbRed: 250/255, green: 246/255, blue: 235/255, alpha: 1)   // #FAF6EB
+        }
+    }
+
+    /// 笔迹颜色：白纸用系统暗色；米纸用稍深的墨色，便于对比。
+    public var inkColor: NSColor {
+        switch self {
+        case .white:  return NSColor.labelColor
+        case .paper:  return NSColor(srgbRed: 60/255, green: 54/255, blue: 48/255, alpha: 1)
+        }
+    }
+}
+
 /// 手稿画布：鼠标 / 触控板 / **iPad 边栏（Sidecar）+ Apple Pencil** 都能直接画，
 /// 笔迹实时出现；压感会改变笔迹粗细。也接受连续互通的速绘底图，并支持
 /// ⌘V 从通用剪贴板粘贴图像。
@@ -15,6 +35,8 @@ import LumoraCore
 public struct InkCanvas: NSViewRepresentable {
     /// 底图（连续互通速绘），铺在笔迹下面，等比居中。
     public var backdrop: Data?
+    /// 画布纸张：白色 / 米色（护眼）。用户可随时切换。
+    public var paper: CanvasPaper
     /// 已保存的笔迹（页面归一化坐标，原点左上）。
     public var strokes: [[CGPoint]]
     /// 基础笔宽（压感会在此基础上放大）。
@@ -24,10 +46,12 @@ public struct InkCanvas: NSViewRepresentable {
     /// 从剪贴板粘到图像（通用剪贴板 / 连续互通）。
     public var onImagePasted: (Data) -> Void
 
-    public init(backdrop: Data?, strokes: [[CGPoint]], lineWidth: CGFloat = 2,
+    public init(backdrop: Data?, paper: CanvasPaper = .paper,
+                strokes: [[CGPoint]], lineWidth: CGFloat = 2,
                 onCommit: @escaping ([[CGPoint]], CGFloat) -> Void,
                 onImagePasted: @escaping (Data) -> Void) {
         self.backdrop = backdrop
+        self.paper = paper
         self.strokes = strokes
         self.lineWidth = lineWidth
         self.onCommit = onCommit
@@ -36,7 +60,7 @@ public struct InkCanvas: NSViewRepresentable {
 
     public func makeNSView(context: Context) -> InkCanvasNSView {
         let view = InkCanvasNSView()
-        view.apply(backdrop: backdrop, strokes: strokes, lineWidth: lineWidth)
+        view.apply(backdrop: backdrop, paper: paper, strokes: strokes, lineWidth: lineWidth)
         view.onCommit = onCommit
         view.onImagePasted = onImagePasted
         return view
@@ -45,7 +69,7 @@ public struct InkCanvas: NSViewRepresentable {
     public func updateNSView(_ view: InkCanvasNSView, context: Context) {
         view.onCommit = onCommit
         view.onImagePasted = onImagePasted
-        view.apply(backdrop: backdrop, strokes: strokes, lineWidth: lineWidth)
+        view.apply(backdrop: backdrop, paper: paper, strokes: strokes, lineWidth: lineWidth)
     }
 }
 
@@ -60,6 +84,7 @@ public final class InkCanvasNSView: NSView, NSUserInterfaceValidations {
     private var live: [CGPoint] = []
     private var pressures: [CGFloat] = []
     private var baseLineWidth: CGFloat = 2
+    private var paper: CanvasPaper = .paper
     private var needsRedraw = true
 
     public override init(frame frameRect: NSRect) {
@@ -77,10 +102,11 @@ public final class InkCanvasNSView: NSView, NSUserInterfaceValidations {
 
     // MARK: 配置
 
-    func apply(backdrop: Data?, strokes: [[CGPoint]], lineWidth: CGFloat) {
+    func apply(backdrop: Data?, paper: CanvasPaper, strokes: [[CGPoint]], lineWidth: CGFloat) {
         let image = backdrop.flatMap { NSImage(data: $0) }
         let backdropChanged = (image == nil) != (backdropImage == nil) || image !== backdropImage
         backdropImage = image
+        self.paper = paper
         baseLineWidth = lineWidth
         if committed != strokes {
             committed = strokes
@@ -95,7 +121,9 @@ public final class InkCanvasNSView: NSView, NSUserInterfaceValidations {
 
     public override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        ctx.clear(bounds)
+        // 先铺纸张底色：白色 / 米色。笔迹与底图都画在这层之上。
+        ctx.setFillColor(paper.fillColor.cgColor)
+        ctx.fill(bounds)
 
         if let image = backdropImage, image.size.width > 0, image.size.height > 0 {
             let scale = min(bounds.width / image.size.width, bounds.height / image.size.height)
@@ -105,7 +133,7 @@ public final class InkCanvasNSView: NSView, NSUserInterfaceValidations {
                        respectFlipped: true, hints: nil)
         }
 
-        ctx.setStrokeColor(NSColor.labelColor.cgColor)
+        ctx.setStrokeColor(paper.inkColor.cgColor)
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
         for stroke in committed { drawStroke(stroke, width: baseLineWidth, in: ctx) }
