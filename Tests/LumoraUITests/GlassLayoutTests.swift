@@ -82,30 +82,50 @@ final class GlassLayoutTests: XCTestCase {
 
     // MARK: 底层 Canvas：浅灰蓝渐变
 
-    func testCanvasBackdropUsesTheGlassPhotoAndStaysReadable() throws {
-        XCTAssertNotNil(Lumora.GlassCanvas.platformBackgroundImage,
-                        "毛玻璃底板照片应随 App 打包（Resources/glass_background.jpeg）")
+    /// 底板已经是「纯代码生成的毛玻璃板」：不看照片，看质感——
+    /// 底色够亮够柔、上亮下暗、冷调、并且有磨砂颗粒（而不是一块死渐变）。
+    func testCanvasBackdropIsPureFrostedPanelNotAPhoto() throws {
+        let bm = try render(Lumora.GlassCanvas.backdrop, size: CGSize(width: 320, height: 240))
+        // 位图是像素坐标（Retina 下是点坐标的 2 倍），采样按比例来。
+        let w = Double(bm.w), h = Double(bm.h)
 
-        let size = CGSize(width: 320, height: 240)
-        let bm = try render(Lumora.GlassCanvas.backdrop, size: size)
+        let topLeft = bm.average(CGRect(x: w * 0.04, y: h * 0.04,
+                                        width: w * 0.22, height: h * 0.14))
+        let bottomRight = bm.average(CGRect(x: w * 0.74, y: h * 0.82,
+                                            width: w * 0.22, height: h * 0.14))
 
-        // 四块区域：照片铺满整窗 → 不同区域颜色必然不同（不是一块纯色/渐变灰）。
-        let boxes = [CGRect(x: 8, y: 8, width: 60, height: 30),
-                     CGRect(x: 240, y: 8, width: 60, height: 30),
-                     CGRect(x: 8, y: 190, width: 60, height: 30),
-                     CGRect(x: 240, y: 190, width: 60, height: 30)]
-        let samples = boxes.map { bm.average($0) }
-        let lums = samples.map(\.lum)
-        let spread = (lums.max() ?? 0) - (lums.min() ?? 0)
-        XCTAssertGreaterThan(spread, 4, "底板应能看出照片的明暗层次（实测跨度 \(Int(spread))）")
+        let mean = (topLeft.lum + bottomRight.lum) / 2
+        XCTAssertGreaterThan(mean, 195, "毛玻璃板应偏亮（实测平均亮度 \(Int(mean))）")
+        XCTAssertLessThan(mean, 252, "不能糊成纯白，否则看不出玻璃层")
 
-        let tints = Set(samples.map { Int($0.b) - Int($0.r) })
-        XCTAssertGreaterThan(tints.count, 1, "底板应有真实的色彩层次（照片），而不是单一底色")
+        // 上亮下暗：渐变给玻璃层提供明暗。
+        XCTAssertGreaterThan(topLeft.lum, bottomRight.lum + 3,
+                             "左上应比右下亮（\(Int(topLeft.lum)) vs \(Int(bottomRight.lum))）")
 
-        // 白雾之后整体要够亮、够柔和，文字才压得住。
-        let mean = lums.reduce(0, +) / Double(lums.count)
-        XCTAssertGreaterThan(mean, 150, "白雾后应偏亮（实测平均亮度 \(Int(mean))）")
-        XCTAssertLessThan(mean, 240, "不能糊成纯白，否则看不出玻璃后面是照片")
+        // 冷调：整块偏蓝。
+        XCTAssertGreaterThan(bottomRight.b - bottomRight.r, 3, "底板应保持冷调")
+
+        // 磨砂颗粒：同一小区域的高频起伏必须存在（纯渐变会接近 0）。
+        let grain = highFrequencyEnergy(bm, CGRect(x: w * 0.38, y: h * 0.40,
+                                                   width: w * 0.24, height: h * 0.20))
+        XCTAssertGreaterThan(grain, 0.20, "应有磨砂颗粒（实测高频能量 \(String(format: "%.2f", grain))）")
+        XCTAssertLessThan(grain, 14, "颗粒不能糙成噪点渣")
+    }
+
+    /// 一小块区域的「高频能量」：每个像素与 3×3 均值的平均偏差。
+    private func highFrequencyEnergy(_ bm: Bitmap, _ box: CGRect) -> Double {
+        var sum = 0.0, n = 0.0
+        let x0 = Int(box.minX), x1 = Int(box.maxX), y0 = Int(box.minY), y1 = Int(box.maxY)
+        for y in (y0 + 1)..<(y1 - 1) where y > 0 && y < bm.h - 1 {
+            for x in (x0 + 1)..<(x1 - 1) where x > 0 && x < bm.w - 1 {
+                var acc = 0.0
+                for dy in -1...1 { for dx in -1...1 { acc += Double(bm.lum(x + dx, y + dy)) } }
+                let localMean = acc / 9
+                sum += abs(Double(bm.lum(x, y)) - localMean)
+                n += 1
+            }
+        }
+        return n > 0 ? sum / n : 0
     }
 
     // MARK: PDF 页面：纯白
@@ -187,7 +207,7 @@ final class GlassLayoutTests: XCTestCase {
 
     /// PDFView 只接受纯色/图案，所以阅读区底色用「渐变图案色」：
     /// 页面保持纯白，页面周围是浅灰蓝渐变。
-    func testPDFSurfaceBackgroundUsesPhotoAndStaysLight() throws {
+    func testPDFSurfaceBackgroundUsesTheSameFrostedPanel() throws {
         let color = Lumora.pdfBackgroundColor(size: CGSize(width: 400, height: 300))
         let image = try XCTUnwrap(color.patternImage)
         let rep = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(image.tiffRepresentation)))
@@ -196,15 +216,16 @@ final class GlassLayoutTests: XCTestCase {
             guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return (0, 0, 0) }
             return (c.redComponent * 255, c.greenComponent * 255, c.blueComponent * 255)
         }
-        let top = sample(w / 2, 2)
-        let bottom = sample(w / 2, h - 3)
+        // 实测：位图 y 小 = 画面顶部。
+        let top = sample(w / 2, 3)
+        let bottom = sample(w / 2, h - 4)
         for (name, s) in [("顶部", top), ("底部", bottom)] {
             let lum = (s.0 + s.1 + s.2) / 3
-            XCTAssertGreaterThan(lum, 150, "\(name)白雾后应偏亮（实测 \(Int(lum))）")
-            XCTAssertLessThan(lum, 250, "\(name)不能是纯白，否则页面和页边糊在一起")
+            XCTAssertGreaterThan(lum, 190, "\(name)应偏亮（实测 \(Int(lum))）")
+            XCTAssertLessThan(lum, 252, "\(name)不能是纯白，否则页面和页边糊在一起")
         }
-        XCTAssertGreaterThan((top.1 + top.2) - (top.0 * 1.6), 0,
-                             "页边应是同一张照片（雾林偏冷绿，不是中性灰）")
+        XCTAssertGreaterThan((top.0 + top.1 + top.2), (bottom.0 + bottom.1 + bottom.2) + 3,
+                             "页边与窗口底板同源：上亮下暗")
     }
 
     /// 毛玻璃主题下 PDF 画布必须透明，露出渐变底（页面本身仍是白的）。
