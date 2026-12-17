@@ -247,6 +247,13 @@ final class AppController: NSObject, NSApplicationDelegate {
 
         PencilDeviceMenu.startMainMenuInstaller()
 
+        // 自测钩子：LUMORA_INK_ADVERTISE=1 时开机就广播手稿同步服务。
+        if ProcessInfo.processInfo.environment["LUMORA_INK_ADVERTISE"] != nil {
+            LumoraUI.InkSyncService.shared.start { strokes in
+                LumoraUI.InkSyncService.log("回调送达 \(strokes.count) 笔")
+            }
+        }
+
         // 体检钩子：LUMORA_MENU_PROBE=1 时打开一次菜单，确认系统是否注入设备子菜单。
         if ProcessInfo.processInfo.environment["LUMORA_MENU_PROBE"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {

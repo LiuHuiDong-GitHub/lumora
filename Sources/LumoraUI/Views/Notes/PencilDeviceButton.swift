@@ -13,24 +13,34 @@ import LumoraCore
 /// target 设成了菜单对象本身（不在响应链里），系统就不会填设备列表。
 public struct PencilDeviceButton: View {
     @ObservedObject private var l10n = L10n.shared
+    private let connectionStatus: String?
+    private let onConnectLiveInk: (() -> Void)?
     private let onSketch: (Data) -> Void
 
-    public init(onSketch: @escaping (Data) -> Void) {
+    public init(connectionStatus: String? = nil,
+                onConnectLiveInk: (() -> Void)? = nil,
+                onSketch: @escaping (Data) -> Void) {
+        self.connectionStatus = connectionStatus
+        self.onConnectLiveInk = onConnectLiveInk
         self.onSketch = onSketch
     }
 
     public var body: some View {
         Button {
-            #if canImport(AppKit)
-            PencilDeviceMenu.shared.present(onSketch: onSketch)
-            #endif
+            if let onConnectLiveInk {
+                onConnectLiveInk()
+            } else {
+                #if canImport(AppKit)
+                PencilDeviceMenu.shared.present(onSketch: onSketch)
+                #endif
+            }
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "pencil.and.outline")
                     .font(.system(size: 11, weight: .semibold))
-                Text(l10n.t("连接画笔设备"))
+                Text(connectionStatus ?? l10n.t("连接画笔设备"))
                     .font(.system(size: 11.5, weight: .medium))
-                Image(systemName: "chevron.down")
+                Image(systemName: connectionStatus == nil ? "chevron.down" : "antenna.radiowaves.left.and.right")
                     .font(.system(size: 8, weight: .semibold))
                     .foregroundStyle(.secondary)
             }

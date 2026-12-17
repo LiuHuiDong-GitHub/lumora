@@ -84,6 +84,13 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <string>NSApplication</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Lumora 需要使用麦克风，以便在 AI 问答中实时语音输入。</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Lumora 需要访问本地网络，以便与你的 iPad / iPhone 建立手稿实时同步连接。</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_lumora-ink-v1._tcp</string>
+        <string>_lumora-ink-v1._udp</string>
+    </array>
     <key>NSCameraUsageDescription</key>
     <string>Lumora 需要使用相机，以便通过 iPhone 或 iPad 的连续互通拍照 / 扫描文档。</string>
     <key>NSSpeechRecognitionUsageDescription</key>

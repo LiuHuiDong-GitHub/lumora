@@ -81,29 +81,6 @@ public enum ActiveTool: String, CaseIterable, Identifiable, Codable {
     }
 }
 
-/// Page-normalized point (0…1, top-left origin). Anchoring ink to a page —
-/// not to screen pixels — keeps it correct across scroll, zoom and platforms.
-public struct Point: Codable, Equatable {
-    public var x: Double
-    public var y: Double
-    public init(x: Double, y: Double) { self.x = x; self.y = y }
-    public func clamped() -> Point {
-        Point(x: min(max(x, 0), 1), y: min(max(y, 0), 1))
-    }
-}
-
-public struct Stroke: Codable, Identifiable, Equatable {
-    public var id: String
-    public var points: [Point]
-    public var colorHex: String
-    public var lineWidth: Double
-    public init(id: String = UUID().uuidString, points: [Point],
-                colorHex: String, lineWidth: Double) {
-        self.id = id; self.points = points
-        self.colorHex = colorHex; self.lineWidth = lineWidth
-    }
-}
-
 public enum AnnotationKind: String, Codable {
     case ink
     case text
