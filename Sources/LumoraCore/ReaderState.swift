@@ -1644,22 +1644,29 @@ public final class ReaderState {
     }
 
     /// Write the current state to the auto-save location. Returns false when no
-    /// file is open (e.g. the built-in sample) or the write failed.
+    /// file is open (e.g. the built-in sample).
+    ///
+    /// 序列化 + 写盘在后台队列（`NotesRepository`），主线程只做一次浅拷贝式的
+    /// 快照，所以带几十张纸稿照片的笔记输入时也不会顿一下。
     @discardableResult
     public func saveNotesToDisk() -> Bool {
         guard let path = pdfInfo.fileURL else { return false }
         let pdf = URL(fileURLWithPath: path)
-        guard NotesRepository.shared.save(makeNotesFile(), for: pdf) else { return false }
+        NotesRepository.shared.save(makeNotesFile(), for: pdf)
         notesFileURL = NotesRepository.shared.url(for: pdf)
         isDirty = false
         return true
     }
 
     /// Flush a pending debounced auto-save immediately (before close/switch/quit).
+    /// 退出/切文档必须**同步**落盘，后台异步会丢最后一次编辑。
     public func flushAutosave() {
         autosaveTask?.cancel()
         autosaveTask = nil
-        if isDirty { _ = saveNotesToDisk() }
+        guard isDirty, let path = pdfInfo.fileURL else { return }
+        let pdf = URL(fileURLWithPath: path)
+        NotesRepository.shared.saveSynchronously(makeNotesFile(), for: pdf)
+        isDirty = false
     }
 
     // MARK: - Sample data

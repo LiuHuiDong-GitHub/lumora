@@ -491,10 +491,23 @@ public final class PDFKitDocumentService {
         #endif
     }
 
+    /// 区域 JPEG 缓存：同一页同一区域反复提问时不重复「整页渲染 + 裁剪 + 编码」。
+    /// 整页 1400px 渲染一次约 20ms、JPEG 编码几毫秒，问答里连点几次就能省下不少。
+    private static let regionJPEGCache: NSCache<NSString, NSData> = {
+        let cache = NSCache<NSString, NSData>()
+        cache.countLimit = 96
+        cache.totalCostLimit = 64 * 1024 * 1024
+        return cache
+    }()
+
     /// Render a normalized region of a page and encode it as JPEG for GPT
     /// Vision (on demand only). Returns nil when the region is too small.
     public func regionImageJPEG(pageNumber: Int, region: ChunkRegion,
                                 maxWidth: CGFloat = 1400) -> Data? {
+        let cacheKey = "\(pageNumber)|\(region.x),\(region.y),\(region.width),\(region.height)|\(Int(maxWidth))"
+        if let hit = Self.regionJPEGCache.object(forKey: cacheKey as NSString) {
+            return hit as Data
+        }
         guard let doc = document, let page = doc.page(at: pageNumber - 1) else { return nil }
         let bounds = page.bounds(for: .mediaBox)
         guard bounds.width > 0 else { return nil }
@@ -515,10 +528,15 @@ public final class PDFKitDocumentService {
         guard rect.width >= 8, rect.height >= 8, let cropped = cg.cropping(to: rect) else { return nil }
         #if canImport(AppKit)
         let rep = NSBitmapImageRep(cgImage: cropped)
-        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+        guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+        else { return nil }
         #elseif canImport(UIKit)
-        return UIImage(cgImage: cropped).jpegData(compressionQuality: 0.85)
+        guard let jpeg = UIImage(cgImage: cropped).jpegData(compressionQuality: 0.85)
+        else { return nil }
         #endif
+        Self.regionJPEGCache.setObject(jpeg as NSData, forKey: cacheKey as NSString,
+                                       cost: jpeg.count)
+        return jpeg
     }
 
     private static func cgColor(hex: String) -> CGColor {

@@ -23,7 +23,19 @@ public final class ThumbnailProvider {
     private let lock = NSLock()
     private var cache: [String: PlatformImage] = [:]
     private var order: [String] = []
-    private let capacity = 500
+    /// 按物理内存自适应：小内存机器少缓点，大内存机器多留点，避免反复解码。
+    private let capacity: Int = {
+        let mem = ProcessInfo.processInfo.physicalMemory
+        switch mem {
+        case ..<8_000_000_000:   return 150   // 8 GB 以下
+        case 8_000_000_000..<16_000_000_000: return 300
+        default:                return 500   // 16 GB 以上
+        }
+    }()
+    /// 磁盘缓存总量上限，超出后按「最旧修改时间」删除。
+    private let maxDiskBytes: Int64 = 150 * 1024 * 1024  // 150 MB
+    /// 磁盘文件数上限。
+    private let maxDiskFiles = 2000
 
     /// 后台队列独占：离屏文档只在这个串行队列上访问，和主线程零共享。
     private var offscreenDocs: [String: PDFDocument] = [:]
@@ -162,6 +174,30 @@ public final class ThumbnailProvider {
         #endif
         try? FileManager.default.createDirectory(at: diskDir, withIntermediateDirectories: true)
         try? png.write(to: file)
+        enforceDiskLimit()
+    }
+
+    /// 超出磁盘上限时，按「最旧修改时间」删除最旧的缩略图。
+    private func enforceDiskLimit() {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+                at: diskDir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])
+        else { return }
+        var total: Int64 = 0
+        var items: [(url: URL, date: Date, size: Int64)] = []
+        for url in files where url.pathExtension == "png" {
+            let res = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = Int64(res?.fileSize ?? 0)
+            let date = res?.contentModificationDate ?? .distantPast
+            total += size
+            items.append((url, date, size))
+        }
+        guard total > maxDiskBytes || items.count > maxDiskFiles else { return }
+        items.sort { $0.date < $1.date }
+        for item in items {
+            if total <= maxDiskBytes && items.count <= maxDiskFiles { break }
+            try? FileManager.default.removeItem(at: item.url)
+            total -= item.size
+        }
     }
 
     private static func fnvHex(_ s: String) -> String {

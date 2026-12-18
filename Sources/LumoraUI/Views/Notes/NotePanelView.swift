@@ -1,14 +1,36 @@
 import SwiftUI
 import LumoraCore
 import PhotosUI
+import CryptoKit
 #if canImport(AppKit)
 import AppKit
 #endif
 
 /// 稿图照片：每张带一个稳定 id，配合 ImageDecodeCache 做缩略图 / 全图缓存。
+///
+/// id 用**内容签名**（SHA-256）而不是自增序号：同一张照片无论加几次、
+/// 还是重开文档后重新载入，都得到同一个 id。这带来两个好处——
+///   · 重复照片天然去重（添加前比一下签名即可）；
+///   · 缩略图/大图缓存与磁盘缓存直接按内容命中，不再是「index-长度」这种
+///     换个顺序就失效的 key。
 struct GalleryPhoto: Identifiable, Equatable {
     let id: String
     var data: Data
+
+    init(data: Data) {
+        self.id = GalleryPhoto.signature(of: data)
+        self.data = data
+    }
+
+    /// 保留给历史数据/测试用的显式 id 构造（id 仍按内容算，避免不同来源打架）。
+    init(id: String, data: Data) {
+        self.id = id
+        self.data = data
+    }
+
+    static func signature(of data: Data) -> String {
+        SHA256.hash(data: data).compactMap { String(format: "%02x", $0) }.joined()
+    }
 }
 
 /// 拖拽排序的纯逻辑：把 `dragging` 挪到 `target` 的位置（目标在后方则放到其后）。
@@ -86,6 +108,9 @@ public struct NotePanelView: View {
     @State private var draggedPhotoID: String? = nil
     /// 显示区当前铺着的那张图（阶梯加载的产物）。
     @State private var stageImage: PlatformImage? = nil
+    /// 显示区的缩放倍率与平移量（1 = 铺满，双击复位）。
+    @State private var photoZoomScale: CGFloat = 1
+    @State private var photoZoomOffset: CGSize = .zero
     @State private var selectedImageItems: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false
     /// 当天首次进入面板时显示一次「自动保存 / Esc 退出」占位提示。
@@ -402,18 +427,16 @@ public struct NotePanelView: View {
     /// 大图走「阶梯加载」：先铺已经缓存好的缩略图（切到这张照片的瞬间就有画面），
     /// 再后台解 1024 中图、最后补 1600 全图。好处是切照片/翻照片不会在
     /// 主线程上同步解一张几百万像素的图——那正是「点开照片卡一下」的来源。
+    /// 照片**默认铺满整个显示区**，双指捏合放大/缩小、拖拽平移、双击复位。
     private var photoStage: some View {
         ZStack {
             if let photo = currentPhoto {
                 if let shown = stageDisplayImage {
-                    ScrollView([.vertical, .horizontal]) {
-                        Image(platform: shown)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .padding(8)
-                    }
-                    .overlay(alignment: .topTrailing) { trashButton }
+                    ZoomableImageView(image: shown,
+                                      scale: $photoZoomScale,
+                                      offset: $photoZoomOffset)
+                        .overlay(alignment: .topTrailing) { trashButton }
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 } else {
                     ProgressView()
                         .controlSize(.small)
@@ -424,7 +447,19 @@ public struct NotePanelView: View {
             }
         }
         .task(id: currentPhoto?.id) {
+            // 换照片时把缩放/平移复位，否则会用上一张的倍率打开新图。
+            photoZoomScale = 1
+            photoZoomOffset = .zero
             if let photo = currentPhoto { await loadStages(photo) }
+        }
+        .onChange(of: photoZoomScale) { _, scale in
+            // 放大到 1.8 倍以上时换更高清的一档，别让细节糊成一片。
+            guard scale > 1.8, let photo = currentPhoto else { return }
+            Task.detached(priority: .utility) {
+                guard let hi = ImageDecodeCache.shared.image(id: photo.id, data: photo.data,
+                                                            maxPixel: 2048) else { return }
+                await MainActor.run { stageImage = hi }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -573,18 +608,13 @@ public struct NotePanelView: View {
         guard let note = reader.noteDraft(for: target) else { return }
         text = note.content
         source = note.source
-        photos = note.imageDataBase64s.enumerated().compactMap { index, base64 in
+        var seenSignatures = Set<String>()
+        photos = note.imageDataBase64s.compactMap { base64 in
             guard let data = Data(base64Encoded: base64) else { return nil }
-            return GalleryPhoto(id: "photo-\(index)-\(data.count)", data: data)
-        }
-        savedStrokes = note.handwritingStrokes.map { stroke in
-            stroke.points.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
-        }
-        inkBackdrop = note.handwritingBackdropBase64.flatMap { Data(base64Encoded: $0) }
-        // 连续互通刚送来的图像优先铺上（面板可能就是因为这个才打开的）。
-        if let pending = reader.consumePendingInkBackdrop() {
-            inkBackdrop = pending
-            flush()
+            let photo = GalleryPhoto(data: data)
+            // 旧版本可能存进过重复照片：载入时按内容签名去重。
+            guard seenSignatures.insert(photo.id).inserted else { return nil }
+            return photo
         }
         selectedPhotoID = photos.isEmpty ? nil : photos[photos.count - 1].id
         if !photos.isEmpty {
@@ -610,9 +640,17 @@ public struct NotePanelView: View {
         }
         guard !loaded.isEmpty else { return }
 
-        let base = photos.count
-        let added = loaded.enumerated().map { offset, data in
-            GalleryPhoto(id: "photo-\(base + offset)-\(data.count)", data: data)
+        // 同一张照片加第二次直接忽略：id 是内容签名，比对即可。
+        var seen = Set(photos.map(\.id))
+        var added: [GalleryPhoto] = []
+        for data in loaded {
+            let photo = GalleryPhoto(data: data)
+            guard seen.insert(photo.id).inserted else { continue }
+            added.append(photo)
+        }
+        guard !added.isEmpty else {
+            selectedImageItems = []
+            return
         }
         photos.append(contentsOf: added)
         selectedPhotoID = photos[photos.count - 1].id

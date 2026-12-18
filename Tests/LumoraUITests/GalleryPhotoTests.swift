@@ -113,6 +113,37 @@ final class GalleryPhotoTests: XCTestCase {
         state.notes = []
     }
 
+    // MARK: 去重
+
+    /// 同一张照片加第二次不该出现第二个缩略图：id 就是内容签名。
+    func testIdenticalPhotosCollapseToSingleEntry() throws {
+        let png = try makePNG(width: 80, height: 120, color: .black)
+        let first = GalleryPhoto(data: png)
+        let second = GalleryPhoto(data: png)
+        XCTAssertEqual(first.id, second.id, "同一张照片应得到同一个内容签名")
+
+        var seen = Set<String>()
+        var kept: [GalleryPhoto] = []
+        for data in [png, png, png] {
+            let photo = GalleryPhoto(data: data)
+            if seen.insert(photo.id).inserted { kept.append(photo) }
+        }
+        XCTAssertEqual(kept.count, 1, "重复照片应只保留一张")
+    }
+
+    /// 不同内容必须是不同的 id（否则去重会误杀）。
+    func testDifferentPhotosKeepDistinctIDs() throws {
+        let a = GalleryPhoto(data: try makePNG(width: 80, height: 120, color: .black))
+        let b = GalleryPhoto(data: try makePNG(width: 80, height: 120, color: .white))
+        XCTAssertNotEqual(a.id, b.id)
+    }
+
+    /// 签名稳定：同一份数据算两次必须一致（缩略图/磁盘缓存都靠它命中）。
+    func testSignatureIsStable() throws {
+        let png = try makePNG(width: 30, height: 30, color: .black)
+        XCTAssertEqual(GalleryPhoto.signature(of: png), GalleryPhoto.signature(of: png))
+    }
+
     // MARK: 工具
 
     override func setUp() async throws {

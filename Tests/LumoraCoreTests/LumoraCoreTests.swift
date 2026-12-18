@@ -57,7 +57,7 @@ final class LumoraCoreTests: XCTestCase {
                                    aiConversations: [], createdAt: "x", updatedAt: "y")
 
         XCTAssertFalse(repo.hasNotes(for: pdf))
-        XCTAssertTrue(repo.save(file, for: pdf))
+        XCTAssertTrue(repo.saveSynchronously(file, for: pdf))
         XCTAssertTrue(repo.hasNotes(for: pdf))
         let loaded = try XCTUnwrap(repo.load(for: pdf))
         XCTAssertEqual(loaded.notes.first?.content, "自动保存")

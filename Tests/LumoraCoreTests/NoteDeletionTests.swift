@@ -87,7 +87,7 @@ final class NoteDeletionTests: XCTestCase {
                        makeNote(page: 6, text: "留下")]
         state.deleteNotes(onPage: 2)
 
-        XCTAssertTrue(repo.save(state.makeNotesFile(), for: pdf))
+        XCTAssertTrue(repo.saveSynchronously(state.makeNotesFile(), for: pdf))
         let loaded = try XCTUnwrap(repo.load(for: pdf))
         XCTAssertEqual(loaded.notes.map(\.content), ["留下"],
                        ".lumora 文件里只剩没被删除的笔记")
