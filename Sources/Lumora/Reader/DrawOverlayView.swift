@@ -36,8 +36,9 @@ struct DrawOverlayView: View {
                                 }
                                 continue
                             }
-                            for stroke in ann.strokes {
-                                drawStroke(context, stroke, in: rect)
+                            for (index, stroke) in ann.strokes.enumerated() {
+                                drawStroke(context, stroke,
+                                           annotationID: ann.id, index: index, in: rect)
                             }
                         }
                     }
@@ -93,19 +94,22 @@ struct DrawOverlayView: View {
 
     // MARK: Rendering
 
-    private func drawStroke(_ context: GraphicsContext, _ stroke: Stroke, in rect: CGRect) {
-        guard stroke.points.count > 1 else { return }
-        var path = Path()
-        let first = stroke.points[0].clamped()
-        path.move(to: CGPoint(x: rect.minX + CGFloat(first.x) * rect.width,
-                              y: rect.minY + CGFloat(first.y) * rect.height))
-        for p in stroke.points.dropFirst() {
-            let pp = p.clamped()
-            path.addLine(to: CGPoint(x: rect.minX + CGFloat(pp.x) * rect.width,
-                                     y: rect.minY + CGFloat(pp.y) * rect.height))
+    /// 笔迹绘制：路径按「注解 + 笔迹序号」缓存（归一化 0…1 空间），
+    /// 每帧只做一次仿射变换。滚动时 CPU 不再逐点重建路径，只把缓存的
+    /// Path 交给 GPU 变换——这是翻页/缩放不掉帧的关键一笔。
+    private func drawStroke(_ context: GraphicsContext, _ stroke: Stroke,
+                            annotationID: String, index: Int, in rect: CGRect) {
+        guard stroke.points.count > 1, rect.width > 1, rect.height > 1 else { return }
+        let path = AnnotationPathCache.shared.path(for: stroke,
+                                                   key: "\(annotationID)-\(index)")
+        let scale = max(rect.width, rect.height)
+        context.drawLayer { layer in
+            layer.transform = CGAffineTransform(translationX: rect.minX, y: rect.minY)
+                .scaledBy(x: rect.width, y: rect.height)
+            // 线宽写的是绝对大小，除以页面缩放才能保持视觉粗细不变。
+            layer.stroke(path, with: .color(Color(hex: stroke.colorHex)),
+                         lineWidth: CGFloat(stroke.lineWidth) / scale)
         }
-        context.stroke(path, with: .color(Color(hex: stroke.colorHex)),
-                       lineWidth: CGFloat(stroke.lineWidth))
     }
 
     /// 选文涂鸦：浅色透明高亮，压在文字上仍能看清原文。
