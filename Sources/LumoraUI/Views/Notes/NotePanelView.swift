@@ -84,6 +84,8 @@ public struct NotePanelView: View {
     @State private var saveTask: Task<Void, Never>?
     @State private var selectedPhotoID: String? = nil
     @State private var draggedPhotoID: String? = nil
+    /// 显示区当前铺着的那张图（阶梯加载的产物）。
+    @State private var stageImage: PlatformImage? = nil
     @State private var selectedImageItems: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false
     /// 当天首次进入面板时显示一次「自动保存 / Esc 退出」占位提示。
@@ -396,38 +398,84 @@ public struct NotePanelView: View {
     }
 
     /// 右侧显示区：没照片时居中一个大虚线添加框；有照片时显示当前照片 + 右上角删除。
+    ///
+    /// 大图走「阶梯加载」：先铺已经缓存好的缩略图（切到这张照片的瞬间就有画面），
+    /// 再后台解 1024 中图、最后补 1600 全图。好处是切照片/翻照片不会在
+    /// 主线程上同步解一张几百万像素的图——那正是「点开照片卡一下」的来源。
     private var photoStage: some View {
         ZStack {
-            if let photo = currentPhoto,
-               let full = ImageDecodeCache.shared.image(id: photo.id, data: photo.data, maxPixel: 1600) {
-                ScrollView([.vertical, .horizontal]) {
-                    Image(platform: full)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(8)
-                }
-                .overlay(alignment: .topTrailing) {
-                    Button { deleteCurrentPhoto() } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 28, height: 28)
-                            .background(Color(red: 1.0, green: 0.37, blue: 0.34), in: Circle())
-                            .shadow(color: .black.opacity(0.18), radius: 4, y: 1)
+            if let photo = currentPhoto {
+                if let shown = stageDisplayImage {
+                    ScrollView([.vertical, .horizontal]) {
+                        Image(platform: shown)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .padding(8)
                     }
-                    .buttonStyle(.plain)
-                    .padding(8)
-                    .help(l10n.t("删除这张纸稿照片"))
+                    .overlay(alignment: .topTrailing) { trashButton }
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else {
                 addPhotoButton(compact: false)
             }
         }
+        .task(id: currentPhoto?.id) {
+            if let photo = currentPhoto { await loadStages(photo) }
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
             .strokeBorder(Color.primary.opacity(0.09)))
+    }
+
+    private var trashButton: some View {
+        Button { deleteCurrentPhoto() } label: {
+            Image(systemName: "trash")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 28, height: 28)
+                .background(Color(red: 1.0, green: 0.37, blue: 0.34), in: Circle())
+                .shadow(color: .black.opacity(0.18), radius: 4, y: 1)
+        }
+        .buttonStyle(.plain)
+        .padding(8)
+        .help(l10n.t("删除这张纸稿照片"))
+    }
+
+    /// 显示区这一帧该铺哪张图：优先用缓存里**已经解好**的最高一档，
+    /// 一档都没有时才退回 160px 缩略图（解码极快，不会卡主线程）。
+    private var stageDisplayImage: PlatformImage? {
+        guard let photo = currentPhoto else { return nil }
+        if let stageImage { return stageImage }
+        for pixel in [1600, 1024] {
+            if let ready = ImageDecodeCache.shared.cached(id: photo.id, maxPixel: pixel) { return ready }
+        }
+        return ImageDecodeCache.shared.image(id: photo.id, data: photo.data, maxPixel: 160)
+    }
+
+    /// 阶梯加载：160（缓存命中）→ 1024 → 1600，解码全在后台线程。
+    private func loadStages(_ photo: GalleryPhoto) async {
+        stageImage = nil
+        if let thumb = ImageDecodeCache.shared.cached(id: photo.id, maxPixel: 160)
+            ?? ImageDecodeCache.shared.image(id: photo.id, data: photo.data, maxPixel: 160) {
+            stageImage = thumb
+        }
+
+        let mid = await Task.detached(priority: .userInitiated) {
+            ImageDecodeCache.shared.image(id: photo.id, data: photo.data, maxPixel: 1024)
+        }.value
+        guard !Task.isCancelled else { return }
+        if let mid { stageImage = mid }
+
+        let full = await Task.detached(priority: .utility) {
+            ImageDecodeCache.shared.image(id: photo.id, data: photo.data, maxPixel: 1600)
+        }.value
+        guard !Task.isCancelled else { return }
+        if let full { stageImage = full }
     }
 
     /// 添加入口：未添加时是显示区中央的虚线大框，已有照片时是缩略图栏底部的小按钮。
@@ -481,6 +529,7 @@ public struct NotePanelView: View {
     private func deleteCurrentPhoto() {
         guard let photo = currentPhoto else { return }
         ImageDecodeCache.shared.forget(id: photo.id)
+        stageImage = nil
         let index = photos.firstIndex { $0.id == photo.id }
         photos.removeAll { $0.id == photo.id }
         if let index, !photos.isEmpty {

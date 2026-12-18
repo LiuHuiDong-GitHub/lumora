@@ -130,9 +130,31 @@ public final class OCRTextService {
 
     // MARK: - Whole-document indexing
 
-    /// OCR every page that is not already cached. `onPage` fires (in order) as
-    /// each page finishes so the UI can search progressively; `isCancelled` is
-    /// polled between pages. Returns the merged page→text map.
+    /// 全书 OCR 的并发度。
+    ///
+    /// 「渲染串行 + 识别并发」是这里的关键：`PDFDocument` 不是线程安全的，
+    /// 多个线程同时碰同一份页对象会把 CoreGraphics 的锁重入搞崩（历史上真崩过），
+    /// 但 Vision 的每个 `VNRecognizeTextRequest` 互相独立、可以放心并行——
+    /// 于是把最贵的识别（约占单页耗时的 2/3）摊到多核和 GPU / ANE 上。
+    ///
+    /// 上限刻意压在 4：再高就是和前台渲染抢 GPU，用户会先感觉到掉帧。
+    public static var ocrConcurrency: Int {
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        let base = max(1, min(4, cores - 1))
+        // 机身过热时退回串行，先把温度降下来再谈速度。
+        switch ProcessInfo.processInfo.thermalState {
+        case .serious, .critical: return 1
+        default: return base
+        }
+    }
+
+    /// OCR every page that is not already cached. `onPage` fires as each page
+    /// finishes so the UI can search progressively; `isCancelled` is polled
+    /// between pages. Returns the merged page→text map.
+    ///
+    /// `priorityPages`（0-based）会**最先**处理：用户打开书后马上能搜当前页、
+    /// 目录附近的那几页，其余页在后台按顺序补齐——把「等全书 OCR 完才能用」
+    /// 变成「当前页立刻可用」。
     ///
     /// Loads its **own** `PDFDocument` from `url` so background OCR never shares
     /// page/CGPDF objects with the on-screen `PDFView` (which triggers a
@@ -140,28 +162,78 @@ public final class OCRTextService {
     @discardableResult
     public func index(url: URL,
                       existing: [Int: String],
+                      priorityPages: [Int] = [],
                       isCancelled: @escaping () -> Bool,
                       onPage: @escaping (Int, String) -> Void,
                       progress: @escaping (Double) -> Void) -> [Int: String] {
+        guard let document = PDFDocument(url: url) else { return existing }
+        let pageCount = document.pageCount
+        let total = max(1, pageCount)
+
+        // 先把磁盘缓存并进来：调用方可能只传了内存里的一部分页文本，
+        // 已缓存的页绝不能再花一次 OCR（重开一本书应当几乎是瞬时的）。
         var map = existing
-        guard let document = PDFDocument(url: url) else { return map }
-        let total = max(1, document.pageCount)
-        var newly = 0
-        for i in 0..<document.pageCount {
-            if isCancelled() { break }
-            if map[i] != nil { progress(Double(i + 1) / Double(total)); continue }
-            guard let page = document.page(at: i),
-                  let cg = Self.render(page) else {
-                progress(Double(i + 1) / Double(total)); continue
-            }
-            let text = Self.recognizeText(cg)
-            map[i] = text
-            onPage(i, text)
-            newly += 1
-            // Persist every few pages so a long book survives a quit/crash.
-            if newly % 8 == 0 { saveCache(map, for: url) }
-            progress(Double(i + 1) / Double(total))
+        for (page, text) in loadCache(for: url) where !text.isEmpty && map[page] == nil {
+            map[page] = text
         }
+
+        // 处理顺序：先用户马上要看的那几页，再从头到尾补齐。
+        var order: [Int] = []
+        var seen = Set<Int>()
+        for p in priorityPages where p >= 0 && p < pageCount && !seen.contains(p) {
+            if map[p] != nil { continue }
+            seen.insert(p); order.append(p)
+        }
+        for p in 0..<pageCount where !seen.contains(p) && map[p] == nil {
+            order.append(p)
+        }
+        guard !order.isEmpty else {
+            progress(1)
+            return map
+        }
+
+        let lock = NSLock()
+        var completed = map.count
+        var sinceSave = 0
+
+        let workers = Self.ocrConcurrency
+        let ocrQueue = DispatchQueue(label: "lumora.ocr.recognize",
+                                     qos: .utility, attributes: .concurrent)
+        let gate = DispatchSemaphore(value: workers)
+        let group = DispatchGroup()
+
+        // 渲染留在当前线程串行做（PDFKit 只能在单线程上碰），识别丢给并发队列。
+        for index in order {
+            if isCancelled() { break }
+            guard let page = document.page(at: index), let cg = Self.render(page) else {
+                progress(Double(completed) / Double(total))
+                continue
+            }
+            gate.wait()
+            group.enter()
+            ocrQueue.async {
+                let text = Self.recognizeText(cg)
+                lock.lock()
+                map[index] = text
+                completed += 1
+                sinceSave += 1
+                let save = sinceSave >= 16
+                if save { sinceSave = 0 }
+                let done = completed
+                // 落盘用的是锁内快照：否则会和别的 worker 同时写 map。
+                let snapshot = save ? map : [:]
+                lock.unlock()
+
+                onPage(index, text)
+                progress(Double(done) / Double(total))
+                // 长任务中途落盘，退出/崩溃后不必从头再来。
+                if save { self.saveCache(snapshot, for: url) }
+                gate.signal()
+                group.leave()
+            }
+        }
+        group.wait()
+
         saveCache(map, for: url)
         return map
     }

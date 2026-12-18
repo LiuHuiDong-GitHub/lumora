@@ -250,7 +250,16 @@ public final class PDFKitDocumentService {
     /// the text layer; pages without a text layer fall back to Vision OCR (so
     /// scanned pages, figure captions and formulas still enter the index).
     /// Loads its own `PDFDocument` from `url` to stay off the on-screen view.
+    ///
+    /// 扫描版教材的整本索引是打开后最重的一步（每页一次 2000px 渲染 + 整页 OCR）。
+    /// 这里不再「边遍历边同步 OCR」，而是分三段：
+    ///   ① 一遍扫过所有页：抽文本层、记录没有文本层的页（很快，纯 CPU 字符串）；
+    ///   ② 把没有文本层的页交给 `OCRTextService.index`——渲染串行、识别并发，
+    ///      并优先处理用户正在看的那几页；
+    ///   ③ 再一遍组装 chunks。
+    /// 这样全书 OCR 能吃到多核 + GPU/ANE，而且当前页先可用。
     public func extractChunks(url: URL,
+                              priorityPages: [Int] = [],
                               onProgress: @escaping (Double) -> Void = { _ in },
                               isCancelled: @escaping () -> Bool = { false }) -> [PDFChunk] {
         guard let doc = PDFDocument(url: url) else { return [] }
@@ -273,6 +282,44 @@ public final class PDFKitDocumentService {
             walk(root, inherit: "")
         }
 
+        // ① 文本层一遍过；顺手把需要 OCR 的页挑出来。
+        // 扫描书先吃掉逐页 OCR 的磁盘缓存 —— 全文索引通常已经跑过一遍，
+        // 复用之后 chunk 索引几乎是免费的，不会再重复识别同一页。
+        var pageText: [Int: String] = [:]
+        for (page, text) in OCRTextService.shared.loadCache(for: url) where !text.isEmpty {
+            pageText[page] = text
+        }
+        var needsOCR: [Int] = []
+        for i in 0..<doc.pageCount {
+            if isCancelled() { break }
+            guard let page = doc.page(at: i) else { continue }
+            let text = page.string ?? ""
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if pageText[i] == nil { needsOCR.append(i) }
+            } else {
+                pageText[i] = text
+            }
+        }
+        // 让用户正在读的页排在最前面。
+        let priority = priorityPages.filter { needsOCR.contains($0) }
+        if !priority.isEmpty {
+            needsOCR = priority + needsOCR.filter { !priority.contains($0) }
+        }
+
+        // ② 无文本层的页批量 OCR（并发识别，优先页先做）。
+        if !needsOCR.isEmpty, !isCancelled() {
+            let ocr = OCRTextService.shared.index(
+                url: url, existing: [:], priorityPages: needsOCR,
+                isCancelled: isCancelled,
+                onPage: { page, text in pageText[page] = text },
+                progress: { p in
+                    // OCR 阶段占整体进度的大头（文本层一遍很快）。
+                    onProgress(min(0.95, 0.15 + p * 0.8))
+                })
+            for (page, text) in ocr where !text.isEmpty { pageText[page] = text }
+        }
+
+        // ③ 组装 chunks。
         var chunks: [PDFChunk] = []
         var lastSection = ""
         for i in 0..<doc.pageCount {
@@ -283,13 +330,7 @@ public final class PDFKitDocumentService {
             if let s = sectionByPage[i], !s.isEmpty { lastSection = s }
             let section = lastSection.isEmpty ? "第 \(i + 1) 页" : lastSection
 
-            var text = page.string ?? ""
-            let hasTextLayer = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if !hasTextLayer, let cg = OCRTextService.render(page) {
-                // Scanned page → reuse the same Vision OCR used for scanning-PDF
-                // text search so it stays searchable and RAG-retrievable.
-                text = OCRTextService.recognizeText(cg)
-            }
+            let text = pageText[i] ?? page.string ?? ""
             for para in Self.paragraphs(from: text) {
                 chunks.append(PDFChunk(pageNumber: i + 1, section: section,
                                        kind: .text, text: para, createdAt: now))
@@ -304,7 +345,7 @@ public final class PDFKitDocumentService {
                                        createdAt: now, region: region,
                                        visionParsed: false))
             }
-            onProgress(Double(i + 1) / Double(total))
+            onProgress(0.95 + Double(i + 1) / Double(total) * 0.05)
         }
         return chunks
     }

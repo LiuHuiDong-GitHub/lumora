@@ -913,22 +913,52 @@ public final class ReaderState {
 
     // MARK: - RAG index & retrieval
 
+    /// 首屏之后多久才允许启动重活（整本索引 / 整本 OCR）。
+    /// 几百 MB 的扫描书一打开就开跑全书 OCR，会把第一页的渲染挤在后面，
+    /// 用户看到的就是「点了没反应」。留 3 秒让首屏先落地。
+    static let backgroundWorkDelay: TimeInterval = 3.0
+
     /// Build the structured full-book chunk index in the background if it isn't
     /// present yet. The chunks persist into the `.lumora` file via auto-save.
+    ///
+    /// 现在有三处「不跟用户抢资源」的处理：
+    /// ① 延迟 3 秒启动，先让首屏渲染完；
+    /// ② `.background` 优先级（原来是 `.utility`），CPU 争用排在 UI 之后；
+    /// ③ 扫描版先**等**逐页 OCR 索引跑完——那时整本书的页文本已经落盘，
+    ///    chunk 索引直接吃缓存，几乎不花时间，也不会两份 OCR 互相打架。
     public func startRagIndexingIfNeeded() {
         guard pdfChunks.isEmpty, !isRagIndexing, let path = pdfInfo.fileURL else { return }
         let url = URL(fileURLWithPath: path)
+        let token = documentLoadToken
+        let scanned = isScanned
+        let focusPage = max(0, currentPage - 1)
         isRagIndexing = true
         ragIndexProgress = 0
         ragTask?.cancel()
-        ragTask = Task.detached(priority: .utility) {
+        ragTask = Task.detached(priority: .background) {
+            try? await Task.sleep(nanoseconds: UInt64(ReaderState.backgroundWorkDelay * 1_000_000_000))
+            if Task.isCancelled { await ReaderState.shared.finishRagIndexing(); return }
+
+            if scanned {
+                // 等全文 OCR 索引结束（最多等 3 分钟），期间每秒看一眼。
+                for _ in 0..<180 {
+                    if Task.isCancelled { break }
+                    let indexing = await MainActor.run { ReaderState.shared.isOcrIndexing }
+                    if !indexing { break }
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+            }
+            if Task.isCancelled { await ReaderState.shared.finishRagIndexing(); return }
+
             let service = PDFKitDocumentService()
             let chunks = service.extractChunks(
                 url: url,
+                priorityPages: [focusPage],   // 用户正看的那页先 OCR
                 onProgress: { p in Task { @MainActor in ReaderState.shared.ragIndexProgress = p } },
                 isCancelled: { Task.isCancelled })
             await MainActor.run {
                 let s = ReaderState.shared
+                guard s.documentLoadToken == token else { return }
                 guard !Task.isCancelled else { s.isRagIndexing = false; return }
                 s.pdfChunks = chunks
                 s.isRagIndexing = false
@@ -936,6 +966,11 @@ public final class ReaderState {
                 if !chunks.isEmpty { s.isDirty = true }   // persist to .lumora
             }
         }
+    }
+
+    /// 索引任务被取消时复位状态位（否则 UI 会永远停在「索引中」）。
+    private func finishRagIndexing() {
+        isRagIndexing = false
     }
 
     /// Keyword-scored retrieval over the book chunks (top-N by term overlap).
@@ -1456,6 +1491,18 @@ public final class ReaderState {
         let cached = OCRTextService.shared.loadCache(for: url)
         if !cached.isEmpty { ocrTextByPage.merge(cached) { _, new in new } }
 
+        // 目录页 OCR（前 40 页）是打开扫描书后的第一件重活。
+        // 先让首屏渲染完再开始，否则用户会觉得「点了没反应」。
+        let token = documentLoadToken
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(ReaderState.backgroundWorkDelay * 1_000_000_000))
+            guard self.documentLoadToken == token, self.isScanned else { return }
+            self.beginOutlineOCR(url: url, regenerateOutline: regenerateOutline)
+        }
+    }
+
+    /// 目录识别 + 大纲构建（真正的 OCR 重活），由 `startOcr` 延迟后调用。
+    private func beginOutlineOCR(url: URL, regenerateOutline: Bool) {
         // The OCR pass loads its own PDFDocument internally — it must never
         // share pages with the on-screen PDFView (that crashes CoreGraphics).
         OCRService.shared.extractScannedOutline(pdfURL: url) { [weak self] p in
@@ -1492,11 +1539,20 @@ public final class ReaderState {
         isOcrIndexing = true
         ocrIndexProgress = Double(existing.count) / Double(pageCount)
 
-        Task.detached(priority: .utility) { [weak self] in
+        // 用户正在看的那几页最先 OCR：翻到这一页就想要「本页搜索」时，
+        // 不用等整本书跑完。
+        let focus = max(0, currentPage - 1)
+        let priority = [focus, focus - 1, focus + 1, focus + 2]
+            .filter { $0 >= 0 && $0 < pageCount }
+
+        Task.detached(priority: .background) { [weak self] in
+            // 让首屏和目录 OCR 先跑，整本 OCR 稍后接上。
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !token.isCancelled else { return }
             // `index` loads its own PDFDocument from the URL — isolated from the
             // on-screen PDFView so the two never touch the same CGPDF pages.
             let map = OCRTextService.shared.index(
-                url: url, existing: existing,
+                url: url, existing: existing, priorityPages: priority,
                 isCancelled: { token.isCancelled },
                 onPage: { idx, text in
                     Task { @MainActor in

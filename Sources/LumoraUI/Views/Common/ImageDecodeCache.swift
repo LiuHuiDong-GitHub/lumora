@@ -38,6 +38,12 @@ public final class ImageDecodeCache {
         return image
     }
 
+    /// 只查缓存、绝不触发解码：显示层用它挑「已经解好的最高一档」，
+    /// 这样切照片时不会把解码挤到主线程去做。
+    public func cached(id: String, maxPixel: Int?) -> PlatformImage? {
+        cache.object(forKey: "\(id)|\(maxPixel ?? 0)" as NSString)?.image
+    }
+
     public func forget(id: String) {
         lock.lock()
         let keys = keysByID.removeValue(forKey: id) ?? []

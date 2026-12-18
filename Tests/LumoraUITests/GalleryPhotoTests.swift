@@ -92,18 +92,22 @@ final class GalleryPhotoTests: XCTestCase {
         state.openNotePanel(annotationID: "gallery-empty", page: 2)
         state.notePanelMode = .images
 
+        // ① 空图库：显示区中央应是虚线添加框（浅灰但有内容）。
         let withEmpty = try render(bounds: bounds)
         XCTAssertGreaterThan(withEmpty.centerInk, 200,
                              "显示区中央应有虚线添加框（测得中央深色像素 \(withEmpty.centerInk)）")
 
-        // 放进一张全黑照片：显示区中央应变成照片本身（整块变深）。
+        // ② 放一张全黑照片：画面上应出现大片纯黑像素（照片本身）。
+        let emptyBlack = darkPixels(withEmpty.image, below: 100)
         let png = try makePNG(width: 600, height: 800, color: .black)
         state.upsertNotePanel(target: NotePanelTarget(annotationID: "gallery-empty", pageNumber: 2),
                               content: nil, source: .keyboard,
                               imageBase64s: [png.base64EncodedString()], strokes: [])
+
         let withPhoto = try render(bounds: bounds)
-        XCTAssertGreaterThan(withPhoto.centerInk, 500,
-                             "有照片后显示区中央应显示照片（测得 \(withPhoto.centerInk)）")
+        let photoBlack = darkPixels(withPhoto.image, below: 100)
+        XCTAssertGreaterThan(photoBlack, emptyBlack + 10_000,
+                             "有照片后应出现大片照片像素（空态 \(emptyBlack) → 有照片 \(photoBlack)）")
 
         state.closeNotePanel()
         state.notes = []
@@ -122,6 +126,17 @@ final class GalleryPhotoTests: XCTestCase {
         state.notes = []
         // 页签是全局共享状态：用完必须还原，否则会污染后续版式用例。
         state.notePanelMode = .text
+    }
+
+    /// 低于阈值的像素个数（用来判断「照片这一大块黑」是否画出来了）。
+    private func darkPixels(_ image: Rendered, below threshold: Int) -> Int {
+        var count = 0
+        for y in stride(from: 0, to: image.h, by: 2) {
+            for x in stride(from: 0, to: image.w, by: 2) where image.lum(x, y) < threshold {
+                count += 1
+            }
+        }
+        return count
     }
 
     private struct Rendered {

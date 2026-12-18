@@ -158,6 +158,11 @@ struct PDFKitSurface: NSViewRepresentable {
         var lastSetDocument: PDFDocument?
         var lastNavID: UUID?
         private var observingScroll = false
+        /// 滚动/缩放通知按帧合并：一次惯性滚动会发出几百条 bounds 变化，
+        /// 逐条 bump 会让 SwiftUI 把笔迹层整棵重建几百次。
+        private lazy var tick = DisplayTickCoalescer { [weak self] in
+            self?.reader.bumpDisplay()
+        }
         init(reader: ReaderState, bridge: PDFSurfaceBridge) {
             self.reader = reader
             self.bridge = bridge
@@ -187,12 +192,12 @@ struct PDFKitSurface: NSViewRepresentable {
         @objc func didChangeScale() {
             guard let pdfView else { return }
             reader.updateZoomDisplay(pdfView.scaleFactor)
-            // Re-layout virtual pages so their content rescales with the zoom.
-            reader.bumpDisplay()
+            // 虚拟页要跟着缩放进重排，但同样按帧合并。
+            tick.request()
         }
 
         @objc func didScroll() {
-            reader.bumpDisplay()
+            tick.request()
         }
 
         /// Publish the current text selection (page + text + rects) so the quick
