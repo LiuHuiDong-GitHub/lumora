@@ -20,6 +20,9 @@ final class NotePanelLayoutTests: XCTestCase {
         state.notePanelFrame = .default
         state.isDirty = false
         UserDefaults.standard.removeObject(forKey: NotePanelHint.defaultsKey)
+        // 面板页签是跨打开共享的全局状态，这里显式固定，
+        // 否则别的用例留下的「稿图」页签会让版式断言测量错对象。
+        state.notePanelMode = .text
     }
 
     override func tearDown() async throws {

@@ -175,6 +175,9 @@ public enum FinderMarkup {
                 try? await Task.sleep(nanoseconds: 110_000_000)
             }
         }
+        // 4) 一步到位：替用户点掉「Annotate on iOS Device」，打开 iPad / iPhone 连接。
+        // 超时后静默跳过，用户可以手动点（按钮不存在时也不会报错）。
+        _ = await pressAnnotateOniOSDevice(app: pid)
         return .success(())
     }
 
@@ -223,6 +226,47 @@ public enum FinderMarkup {
             return true
         }
         return false
+    }
+
+    /// 「标记」窗口里的「Annotate on iOS Device」按钮可辅助功能触达，
+    /// 所以替用户把它按掉：打开 Markup → 点这个按钮 → iPad/iPhone 弹出来。
+    /// 如果附近没配对设备，系统会自己提示“无可用设备”，不影响主流程；
+    /// 超时后也静默跳过，让用户手动点。
+    static func pressAnnotateOniOSDevice(app pid: pid_t, timeoutMS: Int = 2200) async -> Bool {
+        let start = DispatchTime.now()
+        let axApp = AXUIElementCreateApplication(pid)
+        let limit = UInt64(timeoutMS) * 1_000_000
+        while true {
+            guard let windows = copyValue(axApp, kAXWindowsAttribute) as? [AXUIElement] else { break }
+            for window in windows
+                    where text(window, kAXSubroleAttribute) == "AXQuickLookSubrole"
+                    || text(window, kAXTitleAttribute) == "Quick Look" {
+                if let button = findAnnotateOniOSButton(window) {
+                    AXUIElementPerformAction(button, kAXPressAction as CFString)
+                    return true
+                }
+            }
+            if DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds >= limit { break }
+            try? await Task.sleep(nanoseconds: 60_000_000)
+        }
+        return false
+    }
+
+    /// 深度优先找「标记」工具栏里的「Annotate on iOS Device」按钮。
+    private static func findAnnotateOniOSButton(_ element: AXUIElement) -> AXUIElement? {
+        let haystack = (text(element, kAXTitleAttribute) + " "
+                        + text(element, kAXDescriptionAttribute) + " "
+                        + text(element, kAXHelpAttribute)).lowercased()
+        if haystack.contains("annotate") && haystack.contains("ios") {
+            return element
+        }
+        let role = text(element, kAXRoleAttribute)
+        if role != kAXStaticTextRole as String {
+            for kid in (copyValue(element, kAXChildrenAttribute) as? [AXUIElement]) ?? [] {
+                if let found = findAnnotateOniOSButton(kid) { return found }
+            }
+        }
+        return nil
     }
 
     // MARK: 找选中行
@@ -275,6 +319,11 @@ public enum FinderMarkup {
 
     private static func copyString(_ element: AXUIElement, _ attribute: String) -> String? {
         copyValue(element, attribute) as? String
+    }
+
+    /// 取属性并当成字符串（缺失时为空串）。
+    private static func text(_ element: AXUIElement, _ attribute: String) -> String {
+        copyString(element, attribute) ?? ""
     }
 
     private static func copyBool(_ element: AXUIElement, _ attribute: String) -> Bool? {

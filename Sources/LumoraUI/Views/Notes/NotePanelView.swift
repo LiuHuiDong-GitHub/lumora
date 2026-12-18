@@ -5,6 +5,47 @@ import PhotosUI
 import AppKit
 #endif
 
+/// 稿图照片：每张带一个稳定 id，配合 ImageDecodeCache 做缩略图 / 全图缓存。
+struct GalleryPhoto: Identifiable, Equatable {
+    let id: String
+    var data: Data
+}
+
+/// 拖拽排序的纯逻辑：把 `dragging` 挪到 `target` 的位置（目标在后方则放到其后）。
+/// 抽成纯函数是为了能脱离 `DropInfo`（结构体，无法构造）直接测。
+enum PhotoReorder {
+    @discardableResult
+    static func move(_ photos: inout [GalleryPhoto], dragging: String, onto target: String) -> Bool {
+        guard dragging != target,
+              let from = photos.firstIndex(where: { $0.id == dragging }),
+              let to = photos.firstIndex(where: { $0.id == target }) else { return false }
+        let item = photos.remove(at: from)
+        photos.insert(item, at: to > from ? to : to)
+        return true
+    }
+}
+
+/// 拖拽排序代理：把拖过来的照片插到目标项的位置，位置真变了才落盘。
+struct PhotoReorderDrop: DropDelegate {
+    let itemID: String
+    @Binding var photos: [GalleryPhoto]
+    @Binding var draggedID: String?
+    let onCommit: () -> Void
+
+    func performDrop(info: DropInfo) -> Bool {
+        guard let dragged = draggedID else { return false }
+        var updated = photos
+        withAnimation(.easeInOut(duration: 0.16)) {
+            _ = PhotoReorder.move(&updated, dragging: dragged, onto: itemID)
+        }
+        guard updated.map(\.id) != photos.map(\.id) else { return false }
+        photos = updated
+        draggedID = nil
+        onCommit()
+        return true
+    }
+}
+
 /// The floating note panel: no “取消 / 保存 / 完成” buttons — anything you add
 /// (text / ink / images) saves itself, together with the panel's size and
 /// position, into the document's `.lumora` file. Drag the panel anywhere, resize
@@ -37,12 +78,14 @@ public struct NotePanelView: View {
     @State private var frame: NotePanelFrame = .default
     @State private var text = ""
     @State private var source: NoteSource = .keyboard
-    @State private var images: [Data] = []
+    @State private var photos: [GalleryPhoto] = []
     @State private var savedStrokes: [[CGPoint]] = []
     @State private var currentStroke: [CGPoint] = []
     @State private var saveTask: Task<Void, Never>?
-    @State private var selectedImageIndex = 0
+    @State private var selectedPhotoID: String? = nil
+    @State private var draggedPhotoID: String? = nil
     @State private var selectedImageItems: [PhotosPickerItem] = []
+    @State private var showPhotoPicker = false
     /// 当天首次进入面板时显示一次「自动保存 / Esc 退出」占位提示。
     @State private var showFirstVisitHint = false
     /// 手稿画布纸张：白色 / 米色（护眼），与笔迹一起保存。
@@ -70,7 +113,7 @@ public struct NotePanelView: View {
 
     private var hasContent: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !images.isEmpty || !savedStrokes.isEmpty || currentStroke.count > 1
+            || !photos.isEmpty || !savedStrokes.isEmpty || currentStroke.count > 1
     }
 
     public var body: some View {
@@ -95,7 +138,7 @@ public struct NotePanelView: View {
                         }
                     }
                     .onChange(of: text) { _, _ in scheduleSave() }
-                    .onChange(of: images) { _, _ in flush() }
+                    .onChange(of: photos) { _, _ in flush() }
                     // 选完照片必须真的读进来 —— 之前漏了这一跳，所以「稿图」加不进图片。
                     .onChange(of: selectedImageItems) { _, items in
                         Task { await loadSelectedImages(items) }
@@ -178,7 +221,7 @@ public struct NotePanelView: View {
 
     private var textEditor: some View {
         // 换成 AppKit 文本视图：长文滚动时右侧即时出现进度条，停下自动隐藏。
-        ScrollableTextEditor(text: $text, fontSize: 14, insets: 12)
+        ScrollableTextEditor(text: $text, fontSize: 14, insets: 6)
             .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.09)))
@@ -288,65 +331,164 @@ public struct NotePanelView: View {
         if let url { NSWorkspace.shared.open(url) }
     }
 
-    private var imageGallery: some View {
-        HStack(spacing: 12) {
-            if !images.isEmpty {
-                ScrollView {
-                    VStack(spacing: 8) {
-                        ForEach(Array(images.enumerated()), id: \.offset) { index, data in
-                            if let platform = platformImage(data) {
-                                Button { selectedImageIndex = index } label: {
-                                    platform.resizable().scaledToFill()
-                                        .frame(width: 62, height: 72)
-                                        .clipShape(RoundedRectangle(cornerRadius: 7))
-                                        .overlay(RoundedRectangle(cornerRadius: 7)
-                                            .strokeBorder(selectedImageIndex == index ? Color.accentColor : .clear, lineWidth: 2))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
-                .frame(width: 68)
-            }
+    // MARK: 稿图（纸稿照片）
 
-            ScrollViewReader { proxy in
-                ScrollView(.vertical) {
-                    LazyVStack(spacing: 14) {
-                        ForEach(Array(images.enumerated()), id: \.offset) { index, data in
-                            if let platform = platformImage(data) {
-                                platform.resizable().scaledToFit()
-                                    .frame(maxWidth: .infinity)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                                    .id(index)
-                            }
-                        }
-                        if images.isEmpty {
-                            ContentUnavailableView(l10n.t("添加纸稿照片"), systemImage: "photo.on.rectangle.angled",
-                                                   description: Text(l10n.t("按顺序添加的纸稿照片会显示在图库中")))
-                        }
-                    }
-                    .padding(10)
+    private var imageGallery: some View {
+        HStack(spacing: 8) {
+            if !photos.isEmpty { photoRail }
+            photoStage
+        }
+        // 中央虚线框和缩略图栏底部的小按钮共用这一个系统选图弹窗。
+        .photosPicker(isPresented: $showPhotoPicker,
+                      selection: $selectedImageItems,
+                      maxSelectionCount: 30,
+                      matching: .images,
+                      photoLibrary: .shared())
+    }
+
+    /// 左侧缩略图栏：可拖拽排序；照片存在时，添加按钮落在栏内底部。
+    private var photoRail: some View {
+        ScrollView {
+            LazyVStack(spacing: 8) {
+                ForEach(photos) { photo in
+                    photoThumbnail(photo)
                 }
-                .onChange(of: selectedImageIndex) { _, index in
-                    withAnimation(.easeInOut) { proxy.scrollTo(index, anchor: .center) }
-                }
-                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                addPhotoButton(compact: true)
+                    .padding(.top, 2)
             }
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.09)))
-            .overlay(alignment: .topTrailing) {
-                PhotosPicker(selection: $selectedImageItems, maxSelectionCount: 30,
-                             matching: .images, photoLibrary: .shared()) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 32, height: 32)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                }
-                .padding(10)
+            .padding(.vertical, 8)
+            .padding(.horizontal, 6)
+        }
+        .frame(width: 76)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(Color.primary.opacity(0.09)))
+    }
+
+    private func photoThumbnail(_ photo: GalleryPhoto) -> some View {
+        let isCurrent = photo.id == currentPhoto?.id
+        return Group {
+            if let thumb = ImageDecodeCache.shared.image(id: photo.id, data: photo.data, maxPixel: 160) {
+                Image(platform: thumb)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                Color.primary.opacity(0.06)
             }
         }
+        .frame(width: 62, height: 72)
+        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .strokeBorder(isCurrent ? Color.accentColor : Color.primary.opacity(0.10),
+                          lineWidth: isCurrent ? 2 : 1))
+        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .onTapGesture { selectedPhotoID = photo.id }
+        // 拖拽排序：拖到哪一张上就插到那一张前面。
+        .onDrag {
+            draggedPhotoID = photo.id
+            return NSItemProvider(object: photo.id as NSString)
+        }
+        .onDrop(of: [.text], delegate: PhotoReorderDrop(itemID: photo.id,
+                                                        photos: $photos,
+                                                        draggedID: $draggedPhotoID,
+                                                        onCommit: flush))
+        .help(l10n.t("拖动可调整照片顺序"))
+    }
+
+    /// 右侧显示区：没照片时居中一个大虚线添加框；有照片时显示当前照片 + 右上角删除。
+    private var photoStage: some View {
+        ZStack {
+            if let photo = currentPhoto,
+               let full = ImageDecodeCache.shared.image(id: photo.id, data: photo.data, maxPixel: 1600) {
+                ScrollView([.vertical, .horizontal]) {
+                    Image(platform: full)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(8)
+                }
+                .overlay(alignment: .topTrailing) {
+                    Button { deleteCurrentPhoto() } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 28, height: 28)
+                            .background(Color(red: 1.0, green: 0.37, blue: 0.34), in: Circle())
+                            .shadow(color: .black.opacity(0.18), radius: 4, y: 1)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(8)
+                    .help(l10n.t("删除这张纸稿照片"))
+                }
+            } else {
+                addPhotoButton(compact: false)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(Color.primary.opacity(0.09)))
+    }
+
+    /// 添加入口：未添加时是显示区中央的虚线大框，已有照片时是缩略图栏底部的小按钮。
+    private func addPhotoButton(compact: Bool) -> some View {
+        Button { showPhotoPicker = true } label: {
+            if compact {
+                Image(systemName: "plus")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 40, height: 34)
+                    .background(Color.primary.opacity(0.05),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.22),
+                                      style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "photo.badge.plus")
+                        .font(.system(size: 30, weight: .light))
+                        .foregroundStyle(Color.primary.opacity(0.55))
+                    Text(l10n.t("添加纸稿照片"))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Color.primary.opacity(0.75))
+                    Text(l10n.t("按顺序添加的纸稿照片会显示在图库中"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color.primary.opacity(0.5))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(18)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.primary.opacity(0.03))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.42),
+                                      style: StrokeStyle(lineWidth: 1.6, dash: [7, 5]))
+                        .padding(10)
+                )
+                .contentShape(Rectangle())
+            }
+        }
+        .buttonStyle(.plain)
+        .help(l10n.t("添加纸稿照片"))
+    }
+
+    private var currentPhoto: GalleryPhoto? {
+        photos.first { $0.id == selectedPhotoID } ?? photos.first
+    }
+
+    private func deleteCurrentPhoto() {
+        guard let photo = currentPhoto else { return }
+        ImageDecodeCache.shared.forget(id: photo.id)
+        let index = photos.firstIndex { $0.id == photo.id }
+        photos.removeAll { $0.id == photo.id }
+        if let index, !photos.isEmpty {
+            selectedPhotoID = photos[min(index, photos.count - 1)].id
+        } else {
+            selectedPhotoID = nil
+        }
+        flush()
     }
 
     // MARK: Panel decorations
@@ -374,15 +516,18 @@ public struct NotePanelView: View {
     private func loadNote() {
         guard let target else { return }
         text = ""
-        images = []
+        photos = []
         savedStrokes = []
         currentStroke = []
         inkBackdrop = nil
-        selectedImageIndex = 0
+        selectedPhotoID = nil
         guard let note = reader.noteDraft(for: target) else { return }
         text = note.content
         source = note.source
-        images = note.imageDataBase64s.compactMap { Data(base64Encoded: $0) }
+        photos = note.imageDataBase64s.enumerated().compactMap { index, base64 in
+            guard let data = Data(base64Encoded: base64) else { return nil }
+            return GalleryPhoto(id: "photo-\(index)-\(data.count)", data: data)
+        }
         savedStrokes = note.handwritingStrokes.map { stroke in
             stroke.points.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
         }
@@ -392,24 +537,42 @@ public struct NotePanelView: View {
             inkBackdrop = pending
             flush()
         }
-        selectedImageIndex = images.isEmpty ? 0 : images.count - 1
+        selectedPhotoID = photos.isEmpty ? nil : photos[photos.count - 1].id
+        if !photos.isEmpty {
+            let warm = photos.map { (id: $0.id, data: $0.data) }
+            Task.detached(priority: .utility) { PhotoImport.prewarmThumbnails(warm) }
+        }
     }
 
-    /// 把 PhotosPicker 选中的照片读成 Data 追加进图库（并立刻落盘）。
+    /// 把 PhotosPicker 选中的照片读进来并追加进图库。
+    ///
+    /// 解码 + 降采样 + JPEG 编码全部丢到后台任务，主线程只做数组拼接，
+    /// 所以「选完照片立刻有反馈、界面不卡」；缩略图随后在后台预热，
+    /// 之后滚动列表不会再一次次现解。
     private func loadSelectedImages(_ items: [PhotosPickerItem]) async {
         guard !items.isEmpty else { return }
         var loaded: [Data] = []
         for item in items {
-            if let data = try? await item.loadTransferable(type: Data.self) {
-                loaded.append(PencilDeviceMenu.pngData(from: data))
-            }
+            guard let raw = try? await item.loadTransferable(type: Data.self) else { continue }
+            let normalized = await Task.detached(priority: .userInitiated) {
+                PhotoImport.normalize(raw)
+            }.value
+            loaded.append(normalized)
         }
-        await MainActor.run {
-            guard !loaded.isEmpty else { return }
-            images.append(contentsOf: loaded)
-            selectedImageIndex = images.count - 1
-            selectedImageItems = []
-            flush()
+        guard !loaded.isEmpty else { return }
+
+        let base = photos.count
+        let added = loaded.enumerated().map { offset, data in
+            GalleryPhoto(id: "photo-\(base + offset)-\(data.count)", data: data)
+        }
+        photos.append(contentsOf: added)
+        selectedPhotoID = photos[photos.count - 1].id
+        selectedImageItems = []
+        flush()
+
+        let warm = added.map { (id: $0.id, data: $0.data) }
+        Task.detached(priority: .utility) {
+            PhotoImport.prewarmThumbnails(warm)
         }
     }
 
@@ -434,7 +597,7 @@ public struct NotePanelView: View {
         reader.upsertNotePanel(target: target,
                                content: text.isEmpty ? nil : text,
                                source: source,
-                               imageBase64s: images.map { $0.base64EncodedString() },
+                               imageBase64s: photos.map { $0.data.base64EncodedString() },
                                strokes: inkPoints.isEmpty ? nil : inkPoints,
                                backdropBase64: inkBackdrop?.base64EncodedString())
     }

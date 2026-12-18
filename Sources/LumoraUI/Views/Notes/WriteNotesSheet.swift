@@ -92,7 +92,7 @@ public struct WriteNotesSheet: View {
 
     private var textEditor: some View {
         // 与手稿面板同一套文本编辑区：滚动时右侧即时出现进度条，停下自动隐藏。
-        ScrollableTextEditor(text: $text, fontSize: 14, insets: 12)
+        ScrollableTextEditor(text: $text, fontSize: 14, insets: 6)
             .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.09)))

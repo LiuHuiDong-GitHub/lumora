@@ -146,16 +146,6 @@ struct PDFKitSurface: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(reader: reader, bridge: bridge) }
 
-    /// Gaps between pages: 8pt above + 8pt below when visible, zero when the
-    /// user collapsed them. Shadows are dropped too so the document reads as a
-    /// single uninterrupted sheet.
-    private func applyPageGaps(to pdfView: PDFView, collapsed: Bool) {
-        pdfView.displaysPageBreaks = !collapsed
-        pdfView.pageBreakMargins = collapsed
-            ? NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
-            : NSEdgeInsets(top: 8, left: 0, bottom: 8, right: 0)
-    }
-
     // MARK: Coordinator
 
     @MainActor final class Coordinator: NSObject {
