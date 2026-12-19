@@ -216,6 +216,14 @@ final class ComposerTextView: NSTextView {
                 return true
             }
         }
+        // 兜底：macOS 截图的剪贴板类型是 tiff 的各种变体（public.tiff /
+        // Apple TIFF pasteboard type 等），显式类型检查会漏掉。
+        // 只要能转成 NSImage 就当作图片附件收下。
+        if let image = NSImage(pasteboard: pb),
+           let tiff = image.tiffRepresentation {
+            onPasteImage?(tiff)
+            return true
+        }
         return false
     }
 

@@ -138,6 +138,26 @@ public struct BottomSearchBarView: View {
                             onPasteImage: { data in reader.attachImage(data, label: l10n.t("粘贴的图片")) },
                             onPasteFiles: { urls in urls.forEach { reader.attachFile($0) } })
                 .frame(height: Self.fieldHeight(lines: visibleLines))
+                // 文字超过 6 行时，输入框右上角浮现「全屏」按钮（ChatGPT 网页版手感）。
+                .overlay(alignment: .topTrailing) {
+                    if visibleLines >= 6 {
+                        Button { fullScreen = true } label: {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 18, height: 18)
+                                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 5,
+                                                                                      style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 1).padding(.trailing, 2)
+                        .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                        .hoverTipOnce(l10n.t("全屏编辑"), id: "bottom.fullscreen")
+                    }
+                }
+                .animation(.easeOut(duration: 0.12), value: visibleLines)
 
             HStack(spacing: 12) {
                 Button {
@@ -179,14 +199,8 @@ public struct BottomSearchBarView: View {
 
                 Spacer()
 
-                if visibleLines >= 6 {
-                    Button { fullScreen = true } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .hoverTipOnce(l10n.t("全屏编辑"), id: "bottom.fullscreen")
+                if false {   // 全屏按钮已移到输入框右上角（见下方 overlay）
+                    EmptyView()
                 }
 
                 Button {
@@ -257,7 +271,8 @@ public struct BottomSearchBarView: View {
 }
 
 /// 6 行放不下时的全屏编辑：用同一个输入框组件，只是更高。
-private struct FullScreenComposer: View {
+/// 与 ChatGPT 网页版的展开编辑一致。
+struct FullScreenComposer: View {
     @Environment(ReaderState.self) private var reader
     @ObservedObject private var l10n = L10n.shared
     @State private var lines = 6

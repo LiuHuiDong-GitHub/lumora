@@ -343,26 +343,29 @@ struct ReaderView: View {
                     reader.requestCloseNotePanel()
                     return nil
                 }
-                // 2) 有文字选择：取消选择（不退出工具、不动面板）。
+                // 2) 笔迹气泡（Ask GPT｜write notes）：只收起气泡，
+                //    笔迹保留，并退出笔迹工具回到阅读状态。
+                if reader.dismissAnnotationBubble() { return nil }
+                // 3) 有文字选择：取消选择（不退出工具、不动面板）。
                 if reader.textSelection != nil {
                     reader.clearTextSelection()
                     bridge.clearVisualSelection()
                     return nil
                 }
-                // 3) AI 输入中：关闭并清空（文字 / 图片 / 引用）。
+                // 4) AI 输入中：关闭并清空（文字 / 图片 / 引用）。
                 if reader.aiPanelMode != .collapsed {
                     SpeechService.shared.stop()
                     reader.dismissAiComposerClearingDraft()
                     return nil
                 }
-                // 4) 书签光标：取消放置。
+                // 5) 书签光标：取消放置。
                 if reader.bookmarkPlacementMode {
                     reader.cancelBookmarkPlacement()
                     return nil
                 }
-                // 5) 文本框里的 Esc 不抢（让 AppKit 自己处理）。
+                // 6) 文本框里的 Esc 不抢（让 AppKit 自己处理）。
                 if typing { return event }
-                // 6) 否则退出当前笔迹工具。
+                // 7) 否则退出当前笔迹工具。
                 reader.exitTool()
                 return nil
             }

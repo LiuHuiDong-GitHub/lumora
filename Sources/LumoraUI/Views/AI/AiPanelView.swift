@@ -137,6 +137,8 @@ public struct AiPanelView: View {
 
     /// Whether the history popover is open.
     @State private var showHistory = false
+    /// 输入框实际占用行数（≥6 时在右上角浮现全屏按钮）。
+    @State private var fullScreen = false
 
     private func floatingButton(_ symbol: String, _ help: String, id: String,
                                 action: @escaping () -> Void) -> some View {
@@ -170,6 +172,8 @@ public struct AiPanelView: View {
                     ForEach(messages) { msg in
                         MarkdownMessageRow(message: msg).id(msg.id)
                     }
+                    // 底部锚点：新消息插入后立刻滚到它，而不是等下一次内容变化。
+                    Color.clear.frame(height: 1).id(Self.bottomAnchorID)
                     if reader.isAiStreaming && reader.streamingMessageID == nil {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small)
@@ -186,16 +190,27 @@ public struct AiPanelView: View {
             .onChange(of: reader.currentConversation()?.messages.count ?? 0) { _, _ in
                 scrollToBottom(proxy)
             }
+            // 发送瞬间就跳到底：用户按下发送的那一刻，视线应该已经在最新一条上。
+            .onChange(of: reader.aiScrollRequest) { _, _ in
+                scrollToBottom(proxy, animated: false)
+            }
             .onChange(of: reader.currentConversation()?.messages.last?.content ?? "") { _, _ in
                 if reader.isAiStreaming { scrollToBottom(proxy) }
             }
         }
     }
 
-    private func scrollToBottom(_ proxy: ScrollViewProxy) {
-        guard let last = reader.currentConversation()?.messages.last else { return }
-        withAnimation(.easeOut(duration: 0.12)) {
-            proxy.scrollTo(last.id, anchor: .bottom)
+    /// 列表底部的固定锚点 id。
+    private static let bottomAnchorID = "ai.bottom.anchor"
+
+    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = true) {
+        guard reader.currentConversation()?.messages.isEmpty == false else { return }
+        if animated {
+            withAnimation(.easeOut(duration: 0.12)) {
+                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+            }
+        } else {
+            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
         }
     }
 
@@ -245,6 +260,25 @@ public struct AiPanelView: View {
                                 onPasteFiles: { urls in urls.forEach { reader.attachFile($0) } })
                     .frame(height: max(22, CGFloat(min(max(composerLines, 1), 6))
                                        * AiComposerField.lineHeight(fontSize: 14) + 6))
+                    .overlay(alignment: .topTrailing) {
+                        if composerLines >= 6 {
+                            Button { fullScreen = true } label: {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 18, height: 18)
+                                    .background(.ultraThinMaterial,
+                                                in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.top, 1).padding(.trailing, 2)
+                            .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                            .hoverTipOnce(l10n.t("全屏编辑"), id: "ai.fullscreen")
+                        }
+                    }
+                    .animation(.easeOut(duration: 0.12), value: composerLines)
                 Button(action: send) {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 12, weight: .bold))
@@ -260,6 +294,13 @@ public struct AiPanelView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
+        .sheet(isPresented: $fullScreen) {
+            FullScreenComposer(onSend: {
+                fullScreen = false
+                send()
+            }, onClose: { fullScreen = false })
+            .frame(minWidth: 720, minHeight: 460)
+        }
     }
 
     private var canSend: Bool {

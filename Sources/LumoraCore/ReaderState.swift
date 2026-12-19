@@ -126,6 +126,9 @@ public final class ReaderState {
     }
     public var aiStage: AiStage = .idle
 
+    /// 每发一条消息 +1，AI 面板据此立刻滚到最新一条（ChatGPT 手感）。
+    public var aiScrollRequest = 0
+
     /// 思考模式（自适应 / 深度 / 直答）。改动立即同步给服务层。
     public var reasoningMode: AIService.ReasoningMode = .auto {
         didSet { AIService.shared.reasoningMode = reasoningMode }
@@ -1340,35 +1343,61 @@ public final class ReaderState {
         if aiPanelMode == .collapsed { aiPanelMode = .input }
     }
 
-    // MARK: - 语音提问：鼠标注意区域（悬停截图 + OCR）
+    // MARK: - 语音提问：注意力 Agent（悬停记录 → 松手判定 → 结构化引用）
 
-    /// 本次语音提问已经抓过的页（同一页只抓一次，避免刷屏）。
-    @ObservationIgnored private var attentionCapturedPages = Set<Int>()
+    /// 本轮录音期间鼠标停留出来的候选区域。注意：**悬停只记录，不当引用**，
+    /// 要不要变成引用由松手后的 Agent 判定，避免把无关截图塞进上下文。
+    @ObservationIgnored private var attentionCandidates: [AttentionCandidate] = []
+    /// 每一页第一次进入注意力视野的时间（用来算停留时长）。
+    @ObservationIgnored private var attentionFirstSeen: [Int: Date] = [:]
 
     /// 开始一轮语音提问：清空上一轮的注意力缓存。
     public func beginVoiceCapture() {
-        attentionCapturedPages.removeAll()
+        attentionCandidates.removeAll()
+        attentionFirstSeen.removeAll()
         isVoiceCapturing = true
     }
 
+    /// 松开空格：停录，并把「用户到底在看哪一块」交给注意力 Agent 判定。
+    ///
+    /// 延迟一小拍再判断有两个原因：语音识别的最后一个 partial 结果通常比
+    /// 松手晚一两百毫秒；候选区域的 OCR 也可能还在收尾。350ms 足够两者落定，
+    /// 而且用户感知不到（他这时正准备开口内容确认）。
     public func endVoiceCapture() {
         isVoiceCapturing = false
-        attentionCapturedPages.removeAll()
+        let snapshot = attentionCandidates
+        let page = currentPage
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            self.finalizeAttentionQuotes(candidates: snapshot, currentPage: page)
+        }
     }
 
-    /// 语音提问期间鼠标停在某页上 → 把「用户正在看的这一块」截图 + OCR，
-    /// 作为引用上下文一并送给模型。这是「注意力判断」的落地方式。
+    /// 语音提问期间鼠标停在某页上 → 记下「这块区域」并截图 + OCR。
+    /// 同一页重复停留只更新区域、累加次数（注意力更集中），不重复塞引用。
     public func captureAttentionRegion(page: Int, normalized: Point) {
-        guard let service = pdfService, page >= 1 else { return }
-        guard attentionCapturedPages.insert(page).inserted else { return }
+        guard let service = pdfService, page >= 1, isVoiceCapturing else { return }
 
         // 鼠标附近取一块（页宽 86% × 页高 42%），y 从页底算（PDF 坐标）。
         let w = 0.86, h = 0.42
         let cx = min(max(normalized.x, w / 2), 1 - w / 2)
         let topY = min(max(normalized.y, h / 2), 1 - h / 2)
         let region = ChunkRegion(x: cx - w / 2, y: max(0, 1 - topY - h / 2), width: w, height: h)
-
         let vertical: String = topY < 0.34 ? "页面上部" : (topY > 0.66 ? "页面下部" : "页面中部")
+
+        let now = Date()
+        let firstSeen = attentionFirstSeen[page] ?? now
+        attentionFirstSeen[page] = firstSeen
+
+        if let i = attentionCandidates.firstIndex(where: { $0.page == page }) {
+            attentionCandidates[i].region = region
+            attentionCandidates[i].vertical = vertical
+            attentionCandidates[i].captureCount += 1
+        } else {
+            attentionCandidates.append(
+                AttentionCandidate(page: page, region: region, vertical: vertical,
+                                   firstSeenAt: firstSeen, captureCount: 1))
+        }
 
         Task.detached(priority: .userInitiated) {
             guard let jpeg = service.regionImageJPEG(pageNumber: page, region: region) else { return }
@@ -1377,22 +1406,40 @@ public final class ReaderState {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             await MainActor.run {
                 let s = ReaderState.shared
-                guard s.isVoiceCapturing else { return }
-                let header = "【用户注意力区域 · 第 \(page) 页 · \(vertical)】"
-                let body = (ocr?.isEmpty == false) ? "\(header)\n\(ocr!)" : header
-                // 同一页重复抓时更新原引用，而不是再塞一条。
-                if let i = s.quotedInks.firstIndex(where: { $0.label == "注意区域 · 第 \(page) 页" }) {
-                    s.quotedInks[i].image = image
-                    s.quotedInks[i].text = body
-                } else {
-                    s.quotedInks.append(QuotedInk(label: "注意区域 · 第 \(page) 页",
-                                                   text: body,
-                                                   pageNumber: page,
-                                                   image: image,
-                                                   kind: .screen))
-                }
+                guard let i = s.attentionCandidates.firstIndex(where: { $0.page == page }) else { return }
+                if let image { s.attentionCandidates[i].image = image }
+                if let ocr, !ocr.isEmpty { s.attentionCandidates[i].ocrText = ocr }
             }
         }
+    }
+
+    /// 松手后的判定 + 落引用。Agent 说「相关」才加，最多两块。
+    public func finalizeAttentionQuotes(candidates: [AttentionCandidate], currentPage: Int) {
+        defer { attentionCandidates.removeAll(); attentionFirstSeen.removeAll() }
+        guard !candidates.isEmpty else { return }
+
+        let question = aiDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let decisions = AttentionAgent.evaluate(question: question,
+                                                candidates: candidates,
+                                                currentPage: currentPage)
+        guard !decisions.isEmpty else { return }
+
+        for decision in decisions.prefix(2) {
+            let label = "注意区域 · 第 \(decision.candidate.page) 页"
+            let text = decision.structuredSummary
+            if let i = quotedInks.firstIndex(where: { $0.label == label }) {
+                quotedInks[i].text = text
+                if let image = decision.candidate.image { quotedInks[i].image = image }
+            } else {
+                quotedInks.append(QuotedInk(label: label, text: text,
+                                            pageNumber: decision.candidate.page,
+                                            image: decision.candidate.image,
+                                            kind: .screen))
+            }
+        }
+        // 引用挂上去之后把输入框展开，让用户看见「引了哪一块」再发送。
+        if aiPanelMode == .collapsed { aiPanelMode = .input }
+        AIService.shared.prewarm()
     }
 
     /// 从系统剪贴板取图（回形针按钮用）：有图片就当附件，没有就忽略。
@@ -1405,8 +1452,15 @@ public final class ReaderState {
                 return
             }
         }
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] {
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
+           !urls.isEmpty {
             urls.forEach { attachFile($0) }
+            return
+        }
+        // 兜底：截图剪贴板常常是 tiff 变体，显式类型查不到，统一用 NSImage 兜住。
+        if let image = NSImage(pasteboard: pb),
+           let tiff = image.tiffRepresentation {
+            attachImage(tiff, label: "粘贴的图片")
         }
         #endif
     }
@@ -1696,6 +1750,7 @@ public final class ReaderState {
         isAiStreaming = true
         streamingMessageID = assistantID
         aiStage = .retrieving
+        aiScrollRequest &+= 1
 
         // 送进模型的上下文 = 引用内容 + （提问里没提页码时）当前页正文。
         // 扫描书没有文本层时，会退回 OCR 缓存；都没有就留空，由 Vision 兜底。
@@ -1873,6 +1928,21 @@ public final class ReaderState {
     }
 
     // MARK: - Tool / sidebar helpers (menu + Esc driven)
+
+    /// Esc：关掉刚画完笔迹旁的「Ask GPT｜write notes」气泡。
+    ///
+    /// 与气泡上的红色删除按钮**语义不同**：这里只收起气泡，
+    /// **笔迹原样保留**在文档里，同时退出笔迹工具回到阅读状态。
+    /// 返回是否真的关掉了一个气泡（供 Esc 分层处理判断要不要继续往下走）。
+    @discardableResult
+    public func dismissAnnotationBubble() -> Bool {
+        guard let id = selectedAnnotationID,
+              let ann = annotations.first(where: { $0.id == id }),
+              ann.kind == .ink else { return false }
+        selectedAnnotationID = nil
+        exitTool()
+        return true
+    }
 
     /// Esc: leave the current tool without hiding it.
     public func exitTool() {
