@@ -53,6 +53,18 @@ public final class AIService {
         if let v = pick("LUMORA_DEEPSEEK_URL", ConfigKeys.deepseekURL) { deepseek.chatURL = v }
         if let v = pick("LUMORA_DEEPSEEK_KEY", ConfigKeys.deepseekKey) { deepseek.apiKey = v }
         if let v = pick("LUMORA_DEEPSEEK_MODEL", ConfigKeys.deepseekModel) { deepseek.model = v }
+
+        // 一次性迁移：旧的默认组合（sol 主 / terra 备）切到新的默认（terra 主 / sol 备）。
+        // 只动「仍是旧默认」的配置，尊重用户主动改过的其它值。
+        let migratedKey = "lumora.ai.migratedTerraPrimary"
+        if !defaults.bool(forKey: migratedKey) {
+            if gpt.model == "gpt-5.6-sol" {
+                gpt.model = "gpt-5.6-terra"
+                gptFallbacks = ["gpt-5.6-sol"]
+                saveConfig()
+            }
+            defaults.set(true, forKey: migratedKey)
+        }
     }
 
     public func saveConfig() {
@@ -127,23 +139,22 @@ public final class AIService {
         func endpoint() -> URL? { URL(string: chatURL) }
     }
 
-    /// GPT-5.6 chat provider — **Sol is the only model** for the AI panel.
-    /// Fallbacks were removed on purpose: the hedged race could silently route
-    /// answers to `luna` / `terra`, making the UI report a different model than
-    /// the one configured here. Pinning `gpt-5.6-sol` keeps config and behaviour
-    /// identical.
+    /// GPT-5.6 chat provider for the AI panel.
+    ///
+    /// 默认主模型是 `terra`：`sol` 的账号池长期性耗尽（503 `proxy_unavailable`），
+    /// 把它放在主路径只会让每次请求都白等一个失败的来回。`sol` 降为备用，
+    /// 一旦上游恢复容量，冷却期外的竞速仍会自动用回它。
+    /// 这些都可在「设置 → AI 接口」里改，或用环境变量覆盖。
     public var gpt: Provider = Provider(
-        name: "GPT-5.6 Sol",
+        name: "GPT-5.6 Terra",
         chatURL: "https://gaccodeapi.com/v1/chat/completions",
         apiKey: "sk-DYBZOUsp9t0QdyUsdvi6rRTdAxzqZ8O3UlMMc6H8Lye1DOXv",
-        model: "gpt-5.6-sol",
+        model: "gpt-5.6-terra",
         usesMaxCompletionTokens: true)
 
-    /// Silent fallbacks used only when the primary `sol` has **no capacity**
-    /// (HTTP 503 `proxy_unavailable` / 429). `luna` is disabled by the proxy
-    /// administrator, so `terra` is the reliable backup. The UI keeps showing
-    /// `Sol`; this just keeps answers flowing during upstream outages.
-    public var gptFallbacks = ["gpt-5.6-terra"]
+    /// 备用模型：主模型 `terra` 无容量（503 / 429）时自动接替。
+    /// 竞速机制保证谁先出字用谁，UI 会如实显示最终应答的模型名。
+    public var gptFallbacks = ["gpt-5.6-sol"]
 
     /// DeepSeek outline provider (fastest & cheapest: deepseek-chat).
     public var deepseek: Provider = Provider(
