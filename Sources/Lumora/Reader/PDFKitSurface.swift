@@ -71,6 +71,7 @@ struct PDFKitSurface: NSViewRepresentable {
         if let doc = reader.displayDocument ?? reader.pdfService?.document {
             pdfView.document = doc
             context.coordinator.lastSetDocument = doc
+            context.coordinator.lastSourceDocument = reader.pdfService?.document
             pdfView.scaleFactor = CGFloat(ReaderState.defaultZoomScale)
         }
         bridge.pdfView = pdfView
@@ -107,10 +108,21 @@ struct PDFKitSurface: NSViewRepresentable {
         let targetDoc = reader.displayDocument ?? reader.pdfService?.document
         if targetDoc !== context.coordinator.lastSetDocument {
             context.coordinator.lastSetDocument = targetDoc
-            pdfView.document = targetDoc
-            // Every newly opened document starts at the shared default zoom
-            // (150%). The scale notification keeps `reader.zoomScale` in sync.
-            pdfView.scaleFactor = CGFloat(ReaderState.defaultZoomScale)
+            let isSourceChange = reader.pdfService?.document !== context.coordinator.lastSourceDocument
+            context.coordinator.lastSourceDocument = reader.pdfService?.document
+            if isSourceChange {
+                // 真的打开了新文件：回到统一的默认缩放。
+                pdfView.document = targetDoc
+                pdfView.scaleFactor = CGFloat(ReaderState.defaultZoomScale)
+            } else {
+                // 同一份文件里虚拟页重排：**保留**缩放与阅读位置，
+                // 否则每次重排都会跳回缩放 100%/150%，表现为「页面突然变大、跳页」。
+                let scale = pdfView.scaleFactor
+                bridge.preservingScroll {
+                    pdfView.document = targetDoc
+                }
+                pdfView.scaleFactor = scale
+            }
         }
         pdfView.backgroundColor = surfaceColor(for: reader.theme, size: pdfView.bounds.size)
         context.coordinator.observeScroll(of: pdfView)
@@ -156,6 +168,9 @@ struct PDFKitSurface: NSViewRepresentable {
         // repeated re-assignment (which triggers accessibility/page-change
         // notifications and can recursively lock CoreGraphics).
         var lastSetDocument: PDFDocument?
+        /// 上一次看到的**源**文档（`pdfService.document`），用来区分
+        /// 「打开新文件」与「同文件里的虚拟页重排」。
+        weak var lastSourceDocument: PDFDocument?
         var lastNavID: UUID?
         private var observingScroll = false
         /// 滚动/缩放通知按帧合并：一次惯性滚动会发出几百条 bounds 变化，

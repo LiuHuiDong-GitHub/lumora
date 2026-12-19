@@ -44,7 +44,7 @@ final class VirtualPageSizingTests: XCTestCase {
 
     // MARK: 以最后一行字作为虚拟页底部线
 
-    func testMeasuredContentHeightTrimsTheVirtualPage() {
+    func testMeasuredContentHeightTrimsTheVirtualPage() async throws {
         installDeck()
         // 测量前：注入页按估算高度撑开（保证不被裁切）。
         XCTAssertGreaterThan(state.virtualPageSize.height, pageHeight,
@@ -52,6 +52,8 @@ final class VirtualPageSizingTests: XCTestCase {
 
         let measured: CGFloat = 900
         state.updateVirtualPageContentHeight(measured)
+        // 重建是防抖的（350ms）：等它落定，模拟真实滚动结束后的测量。
+        try await Task.sleep(for: .milliseconds(500))
 
         XCTAssertEqual(state.virtualPageSize.height, measured, accuracy: 0.51,
                        "虚拟页高度应等于实测内容高度（最后一行字即页底）")
@@ -60,27 +62,32 @@ final class VirtualPageSizingTests: XCTestCase {
                        accuracy: 0.51, "宽度仍与书页一致")
     }
 
-    func testMeasuredHeightNeverCollapsesThePage() {
+    func testMeasuredHeightNeverCollapsesThePage() async throws {
         installDeck()
         state.updateVirtualPageContentHeight(40)
+        try await Task.sleep(for: .milliseconds(500))
         XCTAssertGreaterThanOrEqual(state.virtualPageSize.height, pageHeight * 0.5,
                                     "再短的 deck 也不会把虚拟页压成一条缝")
     }
 
-    func testTinyMeasurementChangesDoNotRebuild() {
+    func testTinyMeasurementChangesDoNotRebuild() async throws {
         installDeck()
         state.updateVirtualPageContentHeight(900)
+        try await Task.sleep(for: .milliseconds(500))
         let doc = state.displayDocument
-        // 抖动（<6pt）不应触发重建，避免“测量→重建→测量”死循环。
+        // 抖动（几个 pt）不应触发重建，避免“测量→重建→测量”死循环。
         state.updateVirtualPageContentHeight(902)
+        try await Task.sleep(for: .milliseconds(500))
         XCTAssertTrue(doc === state.displayDocument, "小于阈值的抖动不重建")
         state.updateVirtualPageContentHeight(1200)
+        try await Task.sleep(for: .milliseconds(500))
         XCTAssertFalse(doc === state.displayDocument, "明显变化需要重建")
     }
 
-    func testDocumentCloseResetsTheMeasurement() {
+    func testDocumentCloseResetsTheMeasurement() async throws {
         installDeck()
         state.updateVirtualPageContentHeight(900)
+        try await Task.sleep(for: .milliseconds(500))
         XCTAssertGreaterThan(state.virtualPageContentHeight, 0)
         state.closeDocument()
         XCTAssertEqual(state.virtualPageContentHeight, 0, "换文档后重新测量")

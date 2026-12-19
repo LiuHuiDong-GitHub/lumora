@@ -13,12 +13,18 @@ struct OutlineView: View {
                           subtitle: reader.hasDocument ? l10n.t("本文档没有可识别的目录") : l10n.t("打开 PDF 以查看目录"))
                     .padding(.top, 8)
             } else {
+                let currentID = reader.currentOutlineItemID()
                 ForEach(reader.displayOutline) { item in
-                    OutlineRow(item: item, depth: 0)
+                    OutlineRow(item: item, depth: 0, currentID: currentID)
                 }
             }
         }
         .padding(.top, 4)
+        .onAppear { reader.revealCurrentOutlineItem() }
+        // 用户翻页 → 目录跟着高亮，并把折叠的上级目录展开。
+        .onChange(of: reader.currentPage) { _, _ in
+            reader.revealCurrentOutlineItem()
+        }
     }
 }
 
@@ -27,6 +33,8 @@ struct OutlineRow: View {
     @ObservedObject private var l10n = L10n.shared
     let item: OutlineItem
     let depth: Int
+    /// 当前页所在的目录项 —— 用它给这一行加高亮底色。
+    let currentID: String?
     @State private var hovered = false
 
     var body: some View {
@@ -69,6 +77,23 @@ struct OutlineRow: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                // 当前正在读的章节 → 高亮（左侧再加一条强调竖线）。
+                .padding(.vertical, 2)
+                .padding(.horizontal, 4)
+                .background {
+                    if currentID == item.id {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.14))
+                    }
+                }
+                .overlay(alignment: .leading) {
+                    if currentID == item.id {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(Color.accentColor)
+                            .frame(width: 2.5)
+                            .padding(.vertical, 3)
+                    }
+                }
                 .hoverHighlight(hovered)
                 .onHover { hovered = $0 }
 
@@ -79,7 +104,15 @@ struct OutlineRow: View {
                             if let vp = item.virtualPage { reader.navigate(toVirtualPage: vp) }
                             else { reader.navigate(to: item.pageNumber) }
                         } label: {
-                            Image(systemName: "bookmark.fill")
+                            HStack(spacing: 2) {
+                                Image(systemName: "bookmark.fill")
+                                // 目录里显示书签的前五个字。
+                                if let bm = reader.bookmarks.first(where: { $0.pageNumber == item.pageNumber }) {
+                                    Text(bm.shortTitle)
+                                        .font(.system(size: 9))
+                                        .lineLimit(1)
+                                }
+                            }
                                 .font(.system(size: 11))
                                 .foregroundStyle(Lumora.Palette.bookmark)
                         }
@@ -110,7 +143,7 @@ struct OutlineRow: View {
 
             if item.isExpanded {
                 ForEach(item.children) { child in
-                    OutlineRow(item: child, depth: depth + 1)
+                    OutlineRow(item: child, depth: depth + 1, currentID: currentID)
                 }
             }
         }

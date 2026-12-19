@@ -101,6 +101,10 @@ public final class StudyGuideCenter: ObservableObject {
                 self.status = verdict.isMathBook ? .ready : .notMath
                 self.showBanner = verdict.isMathBook
                 StudyGuideStore.save(d, forPDF: url)
+                // 是理科书但还没有评估题 → 立刻补生成，用户点按钮就能做题。
+                if verdict.isMathBook, d.cards.isEmpty {
+                    self.generate()
+                }
             }
         }
     }
@@ -112,12 +116,26 @@ public final class StudyGuideCenter: ObservableObject {
         if let doc, !doc.isMathBook { return }
         if (doc?.cards.isEmpty ?? true) { generate(); return }
         isShowing = false
+        dismissBannerAfterDelay()
         activeCardID = doc?.cards.first?.id
         ReaderState.shared.rebuildDisplayDocument()
         ReaderState.shared.navigate(toVirtualPage: ReaderState.shared.nearestUnansweredVirtualPageIndex())
     }
 
     public func close() { isShowing = false }
+
+    /// 用户点过「AI 导学」按钮后：3 秒就把它从页面上撤掉，不再一直挂着。
+    public func dismissBannerAfterDelay() {
+        showBanner = false
+        bannerTask?.cancel()
+        bannerTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            showBanner = false
+        }
+    }
+
+    @ObservationIgnored private var bannerTask: Task<Void, Never>?
 
     public func go(to cardID: String) { activeCardID = cardID }
 

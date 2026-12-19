@@ -65,8 +65,11 @@ struct ReaderView: View {
                 switch phase {
                 case .active(let point):
                     updateSidebarHover(x: point.x, y: point.y, width: geo.size.width)
+                    // 语音提问期间：鼠标停在哪块，就悄悄把那块 OCR 成引用。
+                    scheduleAttentionCapture(at: point, in: geo.size)
                 case .ended:
                     scheduleSidebarHide()
+                    attentionTask?.cancel()
                 }
             }
             .onAppear { installKeyMonitor(); installScrollForwarder() }
@@ -192,7 +195,80 @@ struct ReaderView: View {
             }
 
             selectionQuickActions
+            bookmarkTags
+            bookmarkPlacementLayer
             notePanelHost()
+        }
+    }
+
+    // MARK: 书签（编辑 ▸ 加书签 → 光标变书签 → 点页面右侧放置）
+
+    /// 放置模式：整页覆盖一层点击层，光标换成书签，点哪就在哪插书签。
+    @ViewBuilder private var bookmarkPlacementLayer: some View {
+        if reader.bookmarkPlacementMode {
+            GeometryReader { area in
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onHover { inside in
+                        if inside {
+                            NSCursor.imageCursor(symbol: "bookmark.fill").push()
+                        } else {
+                            NSCursor.pop()
+                        }
+                    }
+                    .gesture(SpatialTapGesture().onEnded { value in
+                        if let hit = bridge.pageHit(at: value.location) {
+                            reader.addBookmark(page: hit.page, anchorY: hit.normalized.y)
+                        } else {
+                            reader.cancelBookmarkPlacement()
+                        }
+                    })
+                    .overlay(alignment: .top) {
+                        Text(l10n.t("点击页面右侧任意位置添加书签 · Esc 取消"))
+                            .font(.system(size: 11, weight: .medium))
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(.regularMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Lumora.Palette.bookmark.opacity(0.4)))
+                            .padding(.top, 10)
+                            .allowsHitTesting(false)
+                    }
+            }
+            .zIndex(70)
+        }
+    }
+
+    /// 当前页右侧的书签小标签：点一下变成输入框，可写最多一行文字。
+    @ViewBuilder private var bookmarkTags: some View {
+        let tags = reader.bookmarks(onPage: reader.currentPage)
+        if !tags.isEmpty {
+            GeometryReader { _ in
+                ForEach(tags) { tag in
+                    // 只画当前真正可见的页上的书签；页滚出屏幕时标签跟着消失。
+                    if let point = bridge.screenPoint(page: tag.pageNumber,
+                                                      normalized: Point(x: 0.99,
+                                                                        y: tag.anchorY ?? 0)) {
+                        BookmarkTagView(tag: tag)
+                            .position(x: point.x + 18, y: point.y)
+                    }
+                }
+            }
+            .allowsHitTesting(true)
+        }
+    }
+
+    // MARK: 语音提问期间的注意力截图
+
+    @State private var attentionTask: Task<Void, Never>?
+
+    /// 鼠标在某处停留 0.45s 才截图，避免划过就抓一堆。
+    private func scheduleAttentionCapture(at point: CGPoint, in size: CGSize) {
+        guard reader.isVoiceCapturing, reader.hasDocument else { return }
+        attentionTask?.cancel()
+        attentionTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled, reader.isVoiceCapturing else { return }
+            guard let hit = bridge.pageHit(at: point) else { return }
+            reader.captureAttentionRegion(page: hit.page, normalized: hit.normalized)
         }
     }
 
@@ -200,7 +276,7 @@ struct ReaderView: View {
     /// （加一层浅色透明涂鸦并进入笔记）。
     @ViewBuilder private var selectionQuickActions: some View {
         if let selection = reader.textSelection, let anchor = selection.anchor,
-           reader.notePanel == nil, reader.aiPanelMode == .collapsed {
+           reader.notePanel == nil {
             GeometryReader { area in
                 let barSize = CGSize(width: 176, height: 26)
                 let above = anchor.minY - barSize.height - 8
@@ -230,7 +306,10 @@ struct ReaderView: View {
 
     private var studyBanner: some View {
         VStack {
-            Button { study.open() } label: {
+            Button {
+                study.open()
+                study.dismissBannerAfterDelay()
+            } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "graduationcap.fill")
                     Text(l10n.t("AI 导学"))
@@ -255,39 +334,84 @@ struct ReaderView: View {
     private func installKeyMonitor() {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { event in
-            // Esc always minimises the floating note panel — even while the
-            // caret sits in its text editor.
-            if event.type == .keyDown, event.keyCode == 53, reader.notePanel != nil {
-                reader.requestCloseNotePanel()
+            let typing = (NSApp.keyWindow?.firstResponder as? NSTextView) != nil
+
+            // ---- Esc：按「最贴近用户当前动作」的顺序逐层退出 ----
+            if event.type == .keyDown, event.keyCode == 53 {
+                // 1) 笔记浮层：关闭（笔迹保留在模型里，不会丢）。
+                if reader.notePanel != nil {
+                    reader.requestCloseNotePanel()
+                    return nil
+                }
+                // 2) 有文字选择：取消选择（不退出工具、不动面板）。
+                if reader.textSelection != nil {
+                    reader.clearTextSelection()
+                    bridge.clearVisualSelection()
+                    return nil
+                }
+                // 3) AI 输入中：关闭并清空（文字 / 图片 / 引用）。
+                if reader.aiPanelMode != .collapsed {
+                    SpeechService.shared.stop()
+                    reader.dismissAiComposerClearingDraft()
+                    return nil
+                }
+                // 4) 书签光标：取消放置。
+                if reader.bookmarkPlacementMode {
+                    reader.cancelBookmarkPlacement()
+                    return nil
+                }
+                // 5) 文本框里的 Esc 不抢（让 AppKit 自己处理）。
+                if typing { return event }
+                // 6) 否则退出当前笔迹工具。
+                reader.exitTool()
                 return nil
             }
-            // Never swallow keys while the user is typing in a text field.
-            if let responder = NSApp.keyWindow?.firstResponder, responder is NSTextView {
-                return event
-            }
-            if event.type == .keyDown {
-                if event.keyCode == 53 {           // Esc
-                    // Esc shrinks the AI panel back to the middle-bottom pill,
-                    // for both the side rail and the middle-bottom panel.
-                    if reader.aiPanelMode == .side || reader.aiPanelMode == .bottom {
+
+            // ---- 空格：展开输入框 + 按住录音（正在打字时完全不拦）----
+            if event.keyCode == 49, !typing {
+                if event.type == .keyDown {
+                    if !event.isARepeat {
+                        reader.openAiComposer()
+                        // 先记下起点：按住超过阈值才算录音，点一下只是展开输入框。
+                        reader.spaceHoldTask?.cancel()
+                        reader.spaceHoldTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(260))
+                            guard !Task.isCancelled else { return }
+                            reader.beginVoiceCapture()
+                            if !SpeechService.shared.isRunning { SpeechService.shared.start() }
+                            // 录音时把面板收成胶囊，识别文字实时显示在那里。
+                            reader.aiPanelMode = .collapsed
+                        }
+                    }
+                    return nil
+                } else {
+                    reader.spaceHoldTask?.cancel()
+                    reader.spaceHoldTask = nil
+                    if reader.isVoiceCapturing || SpeechService.shared.isRunning {
+                        SpeechService.shared.stop()
+                        reader.endVoiceCapture()
+                        // 识别结果留在胶囊里，按 Enter 即可发送。
                         reader.aiPanelMode = .collapsed
                         return nil
                     }
-                    reader.exitTool()
-                    return nil
+                    return event
                 }
-                if event.keyCode == 49,            // Space
-                   reader.aiPanelMode != .collapsed,
-                   !event.isARepeat {
-                    if !SpeechService.shared.isRunning { SpeechService.shared.start() }
-                    return nil
-                }
-            } else if event.type == .keyUp, event.keyCode == 49 {
-                if SpeechService.shared.isRunning {
-                    SpeechService.shared.stop()
+            }
+
+            // ---- Enter：胶囊收起状态下也能直接发送 ----
+            if event.type == .keyDown, (event.keyCode == 36 || event.keyCode == 76), !typing {
+                let hasDraft = !reader.aiDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if hasDraft || !reader.quotedInks.isEmpty {
+                    let text = reader.aiDraft
+                    let quotes = reader.quotedInks
+                    reader.sendAiMessage(text, quotes: quotes)
+                    reader.aiDraft = ""
+                    reader.clearQuotes()
+                    reader.aiPanelMode = reader.aiPanelPreferredMode == .side ? .side : .bottom
                     return nil
                 }
             }
+
             return event
         }
     }

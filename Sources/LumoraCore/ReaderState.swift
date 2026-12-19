@@ -90,7 +90,20 @@ public final class ReaderState {
     private var ragTask: Task<Void, Never>?
 
     // MARK: AI
-    public var aiPanelMode: AiPanelMode = .collapsed
+    public var aiPanelMode: AiPanelMode = .collapsed {
+        didSet {
+            // 记住用户上次把面板停在哪（中间 / 右侧）：点底部搜索框时
+            // 从**上次收缩的位置**展开，而不是永远弹回中间。
+            if aiPanelMode == .bottom || aiPanelMode == .side {
+                aiPanelPreferredMode = aiPanelMode
+            }
+        }
+    }
+    /// 上次展开的位置（`.bottom` 中间 / `.side` 右侧），默认中间。
+    public var aiPanelPreferredMode: AiPanelMode = .bottom
+    /// 输入框草稿提升到这里，两个入口（胶囊 / 面板）共用同一份内容，
+    /// 这样 Esc 清空、切位置、全屏编辑都不会丢文本。
+    public var aiDraft: String = ""
     public var conversations: [AIConversation] = []
     public var currentConversationID: String?
     public var isAiStreaming = false
@@ -98,6 +111,10 @@ public final class ReaderState {
     /// Consecutively-added quoted ink citations (live composer state).
     public var quotedInks: [QuotedInk] = []
     public var isRecording = false
+    /// 正在按住空格做语音识别（驱动胶囊的放大动画与「悬停截图」采集）。
+    public var isVoiceCapturing = false
+    /// 空格「按住判定」的延时任务（点一下只展开输入框，按住才录音）。
+    @ObservationIgnored public var spaceHoldTask: Task<Void, Never>?
 
     // MARK: Persistence
     public var notesFileURL: URL?
@@ -473,22 +490,49 @@ public final class ReaderState {
         virtualInsertIndex = insertAt
         virtualPages = [allCardIDs]
         displayDocument = aug
+        // 标记这是「同一份文件的虚拟页重排」，PDFView 据此**保留**当前缩放
+        // 与滚动位置（否则每次重排都会跳回默认缩放，看起来就是「页面突然变大」）。
+        displayDocumentRebuildToken &+= 1
     }
+
+    /// 每次因虚拟页重排而替换 displayDocument 时自增。
+    /// `PDFKitSurface` 用它区分「打开新文件」与「同文件重排」。
+    public private(set) var displayDocumentRebuildToken = 0
 
     /// Height the deck view measured for its own content (0 = not measured yet).
     /// Set by the reader after layout; `rebuildDisplayDocument()` then trims the
     /// injected page so the last line of text is the page's bottom edge.
     public var virtualPageContentHeight: CGFloat = 0
 
-    /// Apply a freshly measured deck height; rebuilds only on a real change so
-    /// measuring → rebuilding → measuring can't loop forever.
+    /// Apply a freshly measured deck height.
+    ///
+    /// 这里必须非常小心：`rebuildDisplayDocument()` 会换掉 PDFView 的 document，
+    /// 一旦被测量抖动频繁触发，就会出现「虚拟页突然变大（缩放被重置）」+
+    /// 「跳页/卡顿」。所以：
+    /// · 只在高度**显著**变化时才重建（阈值 24pt 且 >2%）；
+    /// · 重建防抖到 350ms，用户停止滚动/停止调整后再动手；
+    /// · 高度夹在合理区间，异常测量值（比如上万 pt）直接丢弃。
     public func updateVirtualPageContentHeight(_ height: CGFloat) {
         let rounded = (height * 2).rounded() / 2
-        guard rounded > 0, abs(rounded - virtualPageContentHeight) > 6 else { return }
+        guard rounded > 0 else { return }
+        let pageHeight = max(1, virtualPageSize.height)
+        // 一屏到 60 屏之间才接受，避免把整页撑成几万点。
+        let lower = pageHeight * 0.35
+        let upper = pageHeight * 60
+        guard rounded >= lower, rounded <= upper else { return }
+        let delta = abs(rounded - virtualPageContentHeight)
+        guard delta > max(24, virtualPageContentHeight * 0.02) else { return }
         virtualPageContentHeight = rounded
-        rebuildDisplayDocument()
-        bumpDisplay()
+        deckHeightTask?.cancel()
+        deckHeightTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            rebuildDisplayDocument()
+            bumpDisplay()
+        }
     }
+
+    @ObservationIgnored private var deckHeightTask: Task<Void, Never>?
 
     /// How many book-sized screens the deck's single long page should cover.
     /// `densityScreens` comes from the 3-questions-per-screen packing rule; the
@@ -888,6 +932,55 @@ public final class ReaderState {
         toggle(&outline)
     }
 
+    // MARK: - 目录跟随当前页
+
+    /// 当前页所在的目录项 id（深度优先里最后一个 pageNumber ≤ 当前页的项）。
+    public func currentOutlineItemID() -> String? {
+        var best: String?
+        func walk(_ items: [OutlineItem]) {
+            for item in items {
+                if item.pageNumber <= currentPage { best = item.id }
+                walk(item.children)
+            }
+        }
+        walk(outline)
+        return best
+    }
+
+    /// 当前页目录项的祖先链（从根到它自己）。
+    public func outlinePath(to id: String) -> [String] {
+        var path: [String] = []
+        func walk(_ items: [OutlineItem], trail: [String]) -> Bool {
+            for item in items {
+                let next = trail + [item.id]
+                if item.id == id { path = next; return true }
+                if walk(item.children, trail: next) { return true }
+            }
+            return false
+        }
+        _ = walk(outline, trail: [])
+        return path
+    }
+
+    /// 让目录跳到当前页所在的项：必要时把祖先目录**自动展开**。
+    public func revealCurrentOutlineItem() {
+        guard let id = currentOutlineItemID() else { return }
+        let path = outlinePath(to: id)
+        guard path.count > 1 else { return }
+        var changed = false
+        func expand(_ items: inout [OutlineItem], ancestors: Set<String>) {
+            for i in items.indices {
+                if ancestors.contains(items[i].id), !items[i].isExpanded {
+                    items[i].isExpanded = true
+                    changed = true
+                }
+                expand(&items[i].children, ancestors: ancestors)
+            }
+        }
+        expand(&outline, ancestors: Set(path.dropLast()))
+        if changed { /* 展开状态是纯 UI 状态，不用写盘 */ }
+    }
+
     // MARK: - Search
 
     public func runSearch() {
@@ -1028,6 +1121,33 @@ public final class ReaderState {
     /// Parse up to `limit` un-parsed visual (image/formula) chunks on `page` with
     /// GPT Vision, storing the structured result and persisting it into the
     /// `.lumora` file. This is the ONLY place vision is invoked at query time.
+    /// 扫描页按需 OCR：只识别当前这一页，结果写进缓存并在下次提问时可用。
+    /// 这是扫描版 PDF「识别不准」场景的第一道补强。
+    public func ocrCurrentPageOnDemand(page: Int) {
+        guard let service = pdfService, page >= 1 else { return }
+        let index = page - 1
+        guard ocrTextByPage[index] == nil else { return }
+        guard let rects = service.document?.page(at: displayIndex(forPDFPage: page))?
+            .bounds(for: .mediaBox) else { return }
+        let full = ChunkRegion(x: 0, y: 0, width: 1, height: 1)
+        _ = rects
+        let boundURL = pdfInfo.fileURL
+        Task.detached(priority: .userInitiated) {
+            guard let jpeg = service.regionImageJPEG(pageNumber: page, region: full,
+                                                     maxWidth: 1600),
+                  let image = PlatformImage(data: jpeg),
+                  let text = service.ocrImage(image),
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return }
+            await MainActor.run {
+                let s = ReaderState.shared
+                // 换文档后结果作废，绝不把上一本书的 OCR 塞进当前书。
+                guard s.pdfInfo.fileURL == boundURL else { return }
+                s.ocrTextByPage[index] = text
+            }
+        }
+    }
+
     public func visionParseVisuals(on page: Int, limit: Int = 3) {
         guard let service = pdfService else { return }
         let targets = pdfChunks
@@ -1179,6 +1299,113 @@ public final class ReaderState {
                             backdropBase64: data.base64EncodedString())
         notePanelMode = .handwriting
         lastInkDeliveryAt = Date()
+    }
+
+    // MARK: - 附件（粘贴 / 拖入 / 内置工具送进来的图片与文件）
+
+    /// 粘贴或拖入的图片 → 引用附件（自动压缩到 1600px 以内）。
+    public func attachImage(_ data: Data, label: String = "图片") {
+        guard let image = PlatformImage(data: data) else { return }
+        let quote = QuotedInk(label: label, text: nil, pageNumber: currentPage,
+                              image: ImageScaler.resized(image, maxPixel: 1600), kind: .image)
+        quotedInks.append(quote)
+        if aiPanelMode == .collapsed { aiPanelMode = .input }
+    }
+
+    // MARK: - 语音提问：鼠标注意区域（悬停截图 + OCR）
+
+    /// 本次语音提问已经抓过的页（同一页只抓一次，避免刷屏）。
+    @ObservationIgnored private var attentionCapturedPages = Set<Int>()
+
+    /// 开始一轮语音提问：清空上一轮的注意力缓存。
+    public func beginVoiceCapture() {
+        attentionCapturedPages.removeAll()
+        isVoiceCapturing = true
+    }
+
+    public func endVoiceCapture() {
+        isVoiceCapturing = false
+        attentionCapturedPages.removeAll()
+    }
+
+    /// 语音提问期间鼠标停在某页上 → 把「用户正在看的这一块」截图 + OCR，
+    /// 作为引用上下文一并送给模型。这是「注意力判断」的落地方式。
+    public func captureAttentionRegion(page: Int, normalized: Point) {
+        guard let service = pdfService, page >= 1 else { return }
+        guard attentionCapturedPages.insert(page).inserted else { return }
+
+        // 鼠标附近取一块（页宽 86% × 页高 42%），y 从页底算（PDF 坐标）。
+        let w = 0.86, h = 0.42
+        let cx = min(max(normalized.x, w / 2), 1 - w / 2)
+        let topY = min(max(normalized.y, h / 2), 1 - h / 2)
+        let region = ChunkRegion(x: cx - w / 2, y: max(0, 1 - topY - h / 2), width: w, height: h)
+
+        let vertical: String = topY < 0.34 ? "页面上部" : (topY > 0.66 ? "页面下部" : "页面中部")
+
+        Task.detached(priority: .userInitiated) {
+            guard let jpeg = service.regionImageJPEG(pageNumber: page, region: region) else { return }
+            let image = PlatformImage(data: jpeg)
+            let ocr = image.flatMap { service.ocrImage($0) }?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            await MainActor.run {
+                let s = ReaderState.shared
+                guard s.isVoiceCapturing else { return }
+                let header = "【用户注意力区域 · 第 \(page) 页 · \(vertical)】"
+                let body = (ocr?.isEmpty == false) ? "\(header)\n\(ocr!)" : header
+                // 同一页重复抓时更新原引用，而不是再塞一条。
+                if let i = s.quotedInks.firstIndex(where: { $0.label == "注意区域 · 第 \(page) 页" }) {
+                    s.quotedInks[i].image = image
+                    s.quotedInks[i].text = body
+                } else {
+                    s.quotedInks.append(QuotedInk(label: "注意区域 · 第 \(page) 页",
+                                                   text: body,
+                                                   pageNumber: page,
+                                                   image: image,
+                                                   kind: .screen))
+                }
+            }
+        }
+    }
+
+    /// 从系统剪贴板取图（回形针按钮用）：有图片就当附件，没有就忽略。
+    public func attachImageFromClipboard() {
+        #if canImport(AppKit)
+        let pb = NSPasteboard.general
+        for type in [NSPasteboard.PasteboardType.png, .tiff] {
+            if let data = pb.data(forType: type) {
+                attachImage(data, label: "粘贴的图片")
+                return
+            }
+        }
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] {
+            urls.forEach { attachFile($0) }
+        }
+        #endif
+    }
+
+    /// 粘贴或拖入的文件 → 引用附件。可读文本（txt/md/PDF）会顺带抽出正文，
+    /// 这样模型即使看不到文件本身也能回答内容相关问题。
+    public func attachFile(_ url: URL) {
+        let name = url.lastPathComponent
+        var text: String?
+        if url.pathExtension.lowercased() == "pdf" {
+            if let doc = PDFDocument(url: url) {
+                var parts: [String] = []
+                for i in 0..<min(6, doc.pageCount) {
+                    if let t = doc.page(at: i)?.string, !t.isEmpty {
+                        parts.append(t)
+                    }
+                    if parts.joined().count > 6000 { break }
+                }
+                text = parts.joined(separator: "\n\n")
+            }
+        } else if let raw = try? String(contentsOf: url, encoding: .utf8) {
+            text = String(raw.prefix(8000))
+        }
+        let quote = QuotedInk(label: name, text: text, pageNumber: currentPage,
+                              kind: .file, fileURL: url)
+        quotedInks.append(quote)
+        if aiPanelMode == .collapsed { aiPanelMode = .input }
     }
 
     /// 「Ask GPT」：把选中的内容作为引用送进 AI 面板的输入框。
@@ -1413,12 +1640,23 @@ public final class ReaderState {
             ? nil
             : quotes.map { QuoteRef(id: $0.id, label: $0.label, page: $0.pageNumber) }
 
+        // 图片 / 附件在聊天记录里以缩略图呈现：只带一张压到 200px 的小图，
+        // 不把原图塞进 .lumora（否则文件会膨胀几十 MB）。
+        let attachments: [MessageAttachment]? = quotes.isEmpty ? nil : quotes.map { q in
+            let thumb = q.image.flatMap { ImageScaler.jpegData(ImageScaler.resized($0, maxPixel: 220), quality: 0.7) }
+            return MessageAttachment(id: q.id, label: q.label, kind: q.kind,
+                                     thumbnailBase64: thumb?.base64EncodedString(),
+                                     fileName: q.fileURL?.lastPathComponent,
+                                     filePath: q.fileURL?.path)
+        }
+
         conversations[idx].messages.append(
             AIMessage(role: .user, content: trimmed, timestamp: now,
                       contextType: hasQuote ? "annotation" : nil,
                       quoteText: (quote?.isEmpty == false) ? quote : nil,
                       quoteLabel: effectiveLabel,
-                      quoteRefs: refs))
+                      quoteRefs: refs,
+                      attachments: attachments))
 
         // Insert an empty assistant message immediately and stream tokens into it,
         // so text appears progressively (like ChatGPT) instead of after a long wait.
@@ -1430,8 +1668,22 @@ public final class ReaderState {
         isAiStreaming = true
         streamingMessageID = assistantID
 
-        // The real quoted content (falling back to the label) is sent to the LLM.
-        let aiContext: String? = (quote?.isEmpty == false) ? quote : quoteLabel
+        // 送进模型的上下文 = 引用内容 + （提问里没提页码时）当前页正文。
+        // 扫描书没有文本层时，会退回 OCR 缓存；都没有就留空，由 Vision 兜底。
+        var contextParts: [String] = []
+        if let quote, !quote.isEmpty { contextParts.append(quote) }
+        else if let quoteLabel { contextParts.append(quoteLabel) }
+        let pageNo = currentPage
+        if let pageText = currentPageText() {
+            contextParts.append("【用户正在阅读：第 \(pageNo) 页】\n" + String(pageText.prefix(4000)))
+        } else if isScanned {
+            // 扫描版没有文本层：先把这一页 OCR 补上（下一次提问就能直接用），
+            // 同时在提示里说清「当前页是图像」，让模型不要瞎猜。
+            ocrCurrentPageOnDemand(page: pageNo)
+            contextParts.append("【用户正在阅读：第 \(pageNo) 页（扫描图像，暂无文本层）】\n"
+                                + "请优先依据用户引用的截图或选区作答；若信息不足，请明确说明需要用户框选区域。")
+        }
+        let aiContext: String? = contextParts.isEmpty ? nil : contextParts.joined(separator: "\n\n")
         // On-demand: read any image/formula blocks on the current page with GPT
         // Vision so figures become retrievable context (fire-and-forget; parsed
         // results persist into .lumora and feed subsequent questions).
@@ -1443,6 +1695,9 @@ public final class ReaderState {
                                                   ragSnippets: ragSnippets)
 
         aiStreamCancel?.cancel()
+        // 换文档保护：这条回答只属于「提问时」那份 PDF，切换后晚到的 token 丢掉，
+        // 否则新文档的 AI 面板会显示上一个 PDF 的答案（用户报的串扰 bug）。
+        let boundURL = pdfInfo.fileURL
         aiStreamCancel = Task { @MainActor in
             var acc = ""
             var flushAt = Date()
@@ -1455,6 +1710,7 @@ public final class ReaderState {
             }
             do {
                 for try await delta in stream {
+                    guard self.pdfInfo.fileURL == boundURL else { return }
                     acc += delta
                     // Throttle UI updates to ~30fps to keep rendering smooth.
                     if Date().timeIntervalSince(flushAt) > 0.033 {
@@ -1584,6 +1840,104 @@ public final class ReaderState {
         if let id = editingTextAnnotationID { deleteTextAnnotationIfEmpty(id: id) }
         editingTextAnnotationID = nil
         activeTool = .none
+    }
+
+    // MARK: - AI 面板 / 输入框交互（空格、Esc、点击外部）
+
+    /// 空格键（或点输入框）：展开输入框，让用户直接打字。
+    public func openAiComposer() {
+        if aiPanelMode == .collapsed { aiPanelMode = .input }
+    }
+
+    /// 点底部搜索框：从**上次收缩的位置**展开（右侧还是中间）。
+    public func reopenAiPanelAtPreferredPlace() {
+        let target = aiPanelPreferredMode
+        aiPanelMode = (target == .side || target == .bottom) ? target : .bottom
+    }
+
+    /// Esc：关闭输入并**清空**内容（文字 / 图片 / 引用）。
+    public func dismissAiComposerClearingDraft() {
+        aiPanelMode = .collapsed
+        aiDraft = ""
+        quotedInks.removeAll()
+        textSelection = nil
+        isVoiceCapturing = false
+    }
+
+    /// 点面板外空白：只收缩，内容全部保留，下次展开继续编辑。
+    public func collapseAiPanelKeepingDraft() {
+        aiPanelMode = .collapsed
+        isVoiceCapturing = false
+    }
+
+    // MARK: - 书签放置（编辑 ▸ 加书签）
+
+    /// 光标变成书签、等待用户在页面右侧点击。
+    public var bookmarkPlacementMode = false
+
+    public func startBookmarkPlacement() {
+        bookmarkPlacementMode = true
+        activeTool = .none
+        editingTextAnnotationID = nil
+    }
+
+    public func cancelBookmarkPlacement() { bookmarkPlacementMode = false }
+
+    /// 在指定页的纵向位置插入书签（anchorY 0…1，从页顶算）。
+    @discardableResult
+    public func addBookmark(page: Int, anchorY: Double?, title: String? = nil) -> Bookmark {
+        let clean = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let bookmark = Bookmark(pageNumber: page,
+                                title: clean.isEmpty ? "第 \(page) 页" : String(clean.prefix(24)),
+                                createdAt: ISO8601DateFormatter().string(from: Date()),
+                                anchorY: anchorY)
+        bookmarks.append(bookmark)
+        updateOutlineMarkers()
+        isDirty = true
+        bookmarkPlacementMode = false
+        return bookmark
+    }
+
+    public func renameBookmark(id: String, title: String) {
+        guard let i = bookmarks.firstIndex(where: { $0.id == id }) else { return }
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        bookmarks[i].title = clean.isEmpty ? "第 \(bookmarks[i].pageNumber) 页"
+                                           : String(clean.prefix(24))
+        updateOutlineMarkers()
+        isDirty = true
+    }
+
+    public func removeBookmark(id: String) {
+        bookmarks.removeAll { $0.id == id }
+        updateOutlineMarkers()
+        isDirty = true
+    }
+
+    /// 当前页的书签（右侧标签用），按纵向位置排序。
+    public func bookmarks(onPage page: Int) -> [Bookmark] {
+        bookmarks.filter { $0.pageNumber == page }
+            .sorted { ($0.anchorY ?? 0) < ($1.anchorY ?? 0) }
+    }
+
+    // MARK: - 当前页文本（AI 上下文）
+
+    /// 用户正在看的那一页的纯文本：文本层优先，扫描页取 OCR 缓存。
+    /// AI 收到「当前页」上下文靠它，避免答非所问。
+    public func currentPageText() -> String? { currentPageTextForTesting(page: currentPage) }
+
+    /// 指定页的正文（越界返回 nil）。名字保留 `ForTesting` 的历史原因不再成立，
+    /// 但对外语义就是「按页取可读文本」。
+    public func currentPageTextForTesting(page: Int) -> String? {
+        guard page >= 1 else { return nil }
+        if let service = pdfService {
+            let display = displayIndex(forPDFPage: page)
+            if let page = service.document?.page(at: display) {
+                let text = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { return text }
+            }
+        }
+        if let cached = ocrTextByPage[page - 1], !cached.isEmpty { return cached }
+        return nil
     }
 
     /// Hide all tool circles (View ▸ 全部收起 / tools menu).

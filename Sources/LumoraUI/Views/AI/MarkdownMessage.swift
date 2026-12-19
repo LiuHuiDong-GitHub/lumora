@@ -59,7 +59,7 @@ struct MarkdownMessageRow: View {
             }
             if let text = message.quoteText, !text.isEmpty {
                 Text(inline(text))
-                    .font(.system(size: 11))
+                    .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                     .truncationMode(.tail)
@@ -78,11 +78,14 @@ struct MarkdownMessageRow: View {
     var body: some View {
         if message.role == .user {
             VStack(alignment: .trailing, spacing: 6) {
+                if let attachments = message.attachments, !attachments.isEmpty {
+                    attachmentRow(attachments)
+                }
                 if hasQuote { userQuote }
                 HStack {
                     Spacer(minLength: 48)
                     Text(inline(message.content))
-                        .font(Lumora.Typo.body)
+                        .font(.system(size: 14))
                         .foregroundStyle(.primary)
                         .textSelection(.enabled)
                         .padding(.horizontal, 12)
@@ -98,10 +101,10 @@ struct MarkdownMessageRow: View {
                     // Cheap, smooth path while tokens arrive.
                     HStack(alignment: .firstTextBaseline, spacing: 0) {
                         Text(message.content.isEmpty ? " " : message.content)
-                            .font(Lumora.Typo.body)
+                            .font(.system(size: 14))
                             .textSelection(.enabled)
                         Text("▍")
-                            .font(Lumora.Typo.body)
+                            .font(.system(size: 14))
                             .foregroundStyle(.secondary)
                             .opacity(0.7)
                     }
@@ -112,6 +115,55 @@ struct MarkdownMessageRow: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// 图片 / 附件缩略图：点图片放大查看，点文件直接在系统里打开
+    /// （和 ChatGPT 网页版一致）。
+    @ViewBuilder private func attachmentRow(_ items: [MessageAttachment]) -> some View {
+        FlowLayout(spacing: 6) {
+            ForEach(items) { item in
+                Button {
+                    openAttachment(item)
+                } label: {
+                    if let base64 = item.thumbnailBase64, let data = Data(base64Encoded: base64),
+                       let image = PlatformImage(data: data) {
+                        Image(platform: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: 92, height: 68)
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.10)))
+                    } else {
+                        HStack(spacing: 5) {
+                            Image(systemName: item.kind == .file ? "doc.fill" : "photo")
+                                .font(.system(size: 11))
+                            Text(item.label)
+                                .font(.system(size: 10.5))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(Color.primary.opacity(0.06),
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+                .buttonStyle(.plain)
+                .help(item.kind == .file ? l10n.t("打开附件") : l10n.t("查看大图"))
+            }
+        }
+        .frame(maxWidth: 320, alignment: .trailing)
+    }
+
+    private func openAttachment(_ item: MessageAttachment) {
+        if item.kind == .file, let path = item.filePath {
+            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+            return
+        }
+        if let base64 = item.thumbnailBase64, let data = Data(base64Encoded: base64),
+           let image = PlatformImage(data: data) {
+            ViewerWindow.show(image: image, title: item.label)
         }
     }
 
@@ -231,13 +283,113 @@ public struct MarkdownView: View {
     public init(text: String) { self.text = text }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                blockView(block)
+        VStack(alignment: .leading, spacing: 10) {
+            // 连续的纯文本块（标题/段落/列表/引用）合并成**一个** Text：
+            // SwiftUI 的 textSelection 只能在一个 Text 内工作，拆成多个视图时
+            // 用户没法跨段落选多行、也复制不全。公式/代码/表格仍单独渲染。
+            ForEach(Array(runs.enumerated()), id: \.offset) { _, run in
+                switch run {
+                case .text(let content):
+                    Text(content)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                case .block(let block):
+                    blockView(block)
+                }
             }
         }
         .onAppear { blocks = Self.parse(text) }
         .onChange(of: text) { _, new in blocks = Self.parse(new) }
+    }
+
+    private enum Run {
+        case text(AttributedString)
+        case block(MDBlock)
+    }
+
+    /// 把 blocks 分组：可合并的连续文本 → 一个 AttributedString；其余各自成块。
+    private var runs: [Run] {
+        var result: [Run] = []
+        var buffer = AttributedString()
+        var bufferEmpty = true
+
+        func flush() {
+            if !bufferEmpty { result.append(.text(buffer)) }
+            buffer = AttributedString()
+            bufferEmpty = true
+        }
+
+        for block in blocks {
+            if let piece = Self.textRun(block) {
+                if !bufferEmpty {
+                    var sep = AttributedString("\n\n")
+                    sep.font = .system(size: 14)
+                    buffer.append(sep)
+                }
+                buffer.append(piece)
+                bufferEmpty = false
+            } else {
+                flush()
+                result.append(.block(block))
+            }
+        }
+        flush()
+        return result
+    }
+
+    /// 一个 block 若只是文字，就返回可合并的富文本；返回 nil 表示要单独渲染。
+    private static func textRun(_ block: MDBlock) -> AttributedString? {
+        switch block {
+        case let .heading(level, content):
+            var a = inline(content)
+            a.font = .system(size: level <= 1 ? 17 : (level == 2 ? 15.5 : 14), weight: .bold)
+            return a
+        case let .paragraph(content):
+            var a = inline(content)
+            a.font = .system(size: 14)
+            return a
+        case let .bullet(items):
+            var a = AttributedString()
+            for (i, item) in items.enumerated() {
+                var line = AttributedString("•  ")
+                line.font = .system(size: 14)
+                line.foregroundColor = Color.secondary
+                a.append(line)
+                var body = inline(item)
+                body.font = .system(size: 14)
+                a.append(body)
+                if i < items.count - 1 {
+                    var nl = AttributedString("\n")
+                    nl.font = .system(size: 14)
+                    a.append(nl)
+                }
+            }
+            return a
+        case let .numbered(items):
+            var a = AttributedString()
+            for (i, item) in items.enumerated() {
+                var num = AttributedString("\(i + 1).  ")
+                num.font = .system(size: 14)
+                num.foregroundColor = Color.secondary
+                a.append(num)
+                var body = inline(item)
+                body.font = .system(size: 14)
+                a.append(body)
+                if i < items.count - 1 {
+                    var nl = AttributedString("\n")
+                    nl.font = .system(size: 14)
+                    a.append(nl)
+                }
+            }
+            return a
+        case let .quote(content):
+            var a = inline(content)
+            a.font = Font.system(size: 14).italic()
+            a.foregroundColor = Color.secondary
+            return a
+        default:
+            return nil
+        }
     }
 
     @ViewBuilder private func blockView(_ block: MDBlock) -> some View {
@@ -247,7 +399,7 @@ public struct MarkdownView: View {
                 .font(.system(size: level <= 1 ? 17 : (level == 2 ? 15 : 13.5), weight: .bold))
                 .padding(.top, 2)
         case let .paragraph(content):
-            Text(inline(content)).font(Lumora.Typo.body)
+            Text(inline(content)).font(.system(size: 14))
         case let .bullet(items):
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
@@ -485,4 +637,37 @@ public struct MarkdownView: View {
                     .replacingOccurrences(of: "^:?-{3,}:?$", with: "", options: .regularExpression)
             }
     }
+}
+
+/// 轻量图片查看窗：附件点开放大用（Esc / 关闭按钮退出）。
+enum ViewerWindow {
+    #if canImport(AppKit)
+    private static var windows: [NSWindow] = []
+
+    static func show(image: PlatformImage, title: String) {
+        let screen = NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let maxW = screen.width * 0.8, maxH = screen.height * 0.8
+        let size = image.size
+        let scale = min(maxW / max(size.width, 1), maxH / max(size.height, 1), 3)
+        let content = CGSize(width: max(320, size.width * scale), height: max(240, size.height * scale))
+
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: content),
+                             styleMask: [.titled, .closable, .resizable],
+                             backing: .buffered, defer: false)
+        window.title = title
+        let imageView = NSImageView(image: image)
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        window.contentView = imageView
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        windows.append(window)
+        // 关掉后从数组里移除，避免窗口对象一直存活。
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
+                                               object: window, queue: .main) { _ in
+            windows.removeAll { $0 === window }
+        }
+    }
+    #else
+    static func show(image: PlatformImage, title: String) {}
+    #endif
 }

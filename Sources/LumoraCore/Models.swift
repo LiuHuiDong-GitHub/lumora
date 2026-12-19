@@ -186,8 +186,19 @@ public struct Bookmark: Codable, Identifiable, Equatable {
     public var pageNumber: Int
     public var title: String
     public var createdAt: String
-    public init(id: String = UUID().uuidString, pageNumber: Int, title: String, createdAt: String) {
-        self.id = id; self.pageNumber = pageNumber; self.title = title; self.createdAt = createdAt
+    /// 页面内纵向位置（0…1，从页顶算）。nil = 整页书签（旧数据）。
+    public var anchorY: Double?
+
+    public init(id: String = UUID().uuidString, pageNumber: Int, title: String,
+                createdAt: String, anchorY: Double? = nil) {
+        self.id = id; self.pageNumber = pageNumber; self.title = title
+        self.createdAt = createdAt; self.anchorY = anchorY
+    }
+
+    /// 目录里显示的书签前几个字。
+    public var shortTitle: String {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(t.prefix(5))
     }
 }
 
@@ -209,15 +220,19 @@ public struct AIMessage: Codable, Identifiable, Equatable {
     /// Structured references for each quoted item, so the panel can render
     /// compact, clickable chips that jump back to the source page.
     public var quoteRefs: [QuoteRef]?
+    /// 随提问一起发出去的图片 / 附件缩略图（对话记录里以缩略图呈现，
+    /// 点图片放大、点文件下载，和 ChatGPT 网页版一致）。
+    public var attachments: [MessageAttachment]?
     public init(id: String = UUID().uuidString, role: MessageRole, content: String,
                 timestamp: String, model: String? = nil,
                 contextType: String? = nil, contextId: String? = nil,
                 quoteText: String? = nil, quoteLabel: String? = nil,
-                quoteRefs: [QuoteRef]? = nil) {
+                quoteRefs: [QuoteRef]? = nil,
+                attachments: [MessageAttachment]? = nil) {
         self.id = id; self.role = role; self.content = content; self.timestamp = timestamp
         self.model = model; self.contextType = contextType; self.contextId = contextId
         self.quoteText = quoteText; self.quoteLabel = quoteLabel
-        self.quoteRefs = quoteRefs
+        self.quoteRefs = quoteRefs; self.attachments = attachments
     }
 }
 
@@ -253,6 +268,15 @@ public struct TextSelection: Identifiable, Equatable {
     }
 }
 
+/// 引用附件的种类（决定对话里点缩略图的行为：放大 / 打开文件）。
+public enum QuoteKind: String, Codable {
+    case ink        // 手写笔迹截选
+    case text       // 选中/页面文字
+    case image      // 粘贴或拖入的图片
+    case file       // 附件（PDF / 文本 / 其它可读文件）
+    case screen     // 语音提问期间悬停页面自动截取的注意区域
+}
+
 public struct QuotedInk: Identifiable, Equatable {
     public var id: String
     public var label: String
@@ -260,13 +284,36 @@ public struct QuotedInk: Identifiable, Equatable {
     public var pageNumber: Int
     public var annotationId: String?
     public var image: PlatformImage?
+    public var kind: QuoteKind
+    /// 附件原始路径（点缩略图时用来打开/另存）。
+    public var fileURL: URL?
     public init(id: String = UUID().uuidString, label: String, text: String? = nil,
-                pageNumber: Int, annotationId: String? = nil, image: PlatformImage? = nil) {
+                pageNumber: Int, annotationId: String? = nil, image: PlatformImage? = nil,
+                kind: QuoteKind = .ink, fileURL: URL? = nil) {
         self.id = id; self.label = label; self.text = text
         self.pageNumber = pageNumber; self.annotationId = annotationId; self.image = image
+        self.kind = kind; self.fileURL = fileURL
     }
     public static func == (lhs: QuotedInk, rhs: QuotedInk) -> Bool {
         lhs.id == rhs.id && lhs.text == rhs.text
+    }
+}
+
+/// 发给 AI 的附件在对话记录里的最小元数据：缩略图 + 名字 + 种类。
+public struct MessageAttachment: Codable, Identifiable, Equatable {
+    public var id: String
+    public var label: String
+    public var kind: QuoteKind
+    /// 压缩过的小图（base64），只用于聊天记录里显示缩略图。
+    public var thumbnailBase64: String?
+    public var fileName: String?
+    public var filePath: String?
+    public init(id: String = UUID().uuidString, label: String, kind: QuoteKind,
+                thumbnailBase64: String? = nil, fileName: String? = nil,
+                filePath: String? = nil) {
+        self.id = id; self.label = label; self.kind = kind
+        self.thumbnailBase64 = thumbnailBase64
+        self.fileName = fileName; self.filePath = filePath
     }
 }
 

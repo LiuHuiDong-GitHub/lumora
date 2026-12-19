@@ -104,6 +104,11 @@ struct LumoraEditCommands: Commands {
         CommandGroup(after: .pasteboard) {
             Button(l10n.t("查找…")) { ReaderState.shared.openSearch() }
                 .keyboardShortcut("f", modifiers: [.command])
+            Divider()
+            // 加书签：光标变成书签，点页面右侧任意位置就插一个书签。
+            Button(l10n.t("加书签")) { ReaderState.shared.startBookmarkPlacement() }
+                .keyboardShortcut("d", modifiers: [.command])
+                .disabled(!ReaderState.shared.hasDocument)
         }
     }
 }

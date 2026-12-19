@@ -79,3 +79,48 @@ private final class NSImageBox {
     let image: PlatformImage
     init(_ image: PlatformImage) { self.image = image }
 }
+
+/// 图片缩放 / 编码的小工具（Core 层也要用，所以不挂在 UI 的 PhotoImport 上）。
+public enum ImageScaler {
+    /// 等比缩放到最长边不超过 `maxPixel`（已经够小就原样返回）。
+    public static func resized(_ image: PlatformImage, maxPixel: Int) -> PlatformImage {
+        #if canImport(AppKit)
+        let size = image.size
+        #else
+        let size = image.size
+        #endif
+        let longest = max(size.width, size.height)
+        guard longest > CGFloat(maxPixel), longest > 0 else { return image }
+        let scale = CGFloat(maxPixel) / longest
+        let target = CGSize(width: max(1, size.width * scale), height: max(1, size.height * scale))
+
+        #if canImport(AppKit)
+        let out = NSImage(size: target)
+        out.lockFocus()
+        NSGraphicsContext.current?.imageInterpolation = .high
+        image.draw(in: NSRect(origin: .zero, size: target),
+                   from: NSRect(origin: .zero, size: size),
+                   operation: .copy, fraction: 1)
+        out.unlockFocus()
+        return out
+        #else
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+        #endif
+    }
+
+    /// JPEG 编码（缩略图用，体积小）。
+    public static func jpegData(_ image: PlatformImage, quality: Double = 0.8) -> Data? {
+        #if canImport(AppKit)
+        var proposed = NSRect(origin: .zero, size: image.size)
+        guard let cg = image.cgImage(forProposedRect: &proposed, context: nil, hints: nil) else { return nil }
+        return NSBitmapImageRep(cgImage: cg)
+            .representation(using: .jpeg, properties: [.compressionFactor: quality])
+        #else
+        return image.jpegData(compressionQuality: quality)
+        #endif
+    }
+}

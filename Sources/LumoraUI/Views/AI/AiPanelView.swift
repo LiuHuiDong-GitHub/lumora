@@ -8,8 +8,7 @@ public struct AiPanelView: View {
     @Environment(ReaderState.self) private var reader
     @ObservedObject private var l10n = L10n.shared
     @Environment(\.colorScheme) private var colorScheme
-    @FocusState private var focused: Bool
-    @State private var draft = ""
+    @State private var composerLines = 1
 
     public init() {}
 
@@ -27,11 +26,12 @@ public struct AiPanelView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 case .side:
-                    // Floating rail: no dimming backdrop, so the PDF on the left
-                    // stays bright and interactive. The spacer carries no hit
-                    // testing, letting clicks reach the page underneath.
-                    HStack(spacing: 0) {
-                        Spacer(minLength: 0)
+                    // Floating rail: PDF on the left stays bright, but a click on the
+                    // empty area still collapses the panel (无需点右上角)。
+                    ZStack(alignment: .trailing) {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { reader.collapseAiPanelKeepingDraft() }
                         sideRail(in: geo)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
@@ -50,7 +50,7 @@ public struct AiPanelView: View {
     private var dismissCatcher: some View {
         Color.clear
             .contentShape(Rectangle())
-            .onTapGesture { reader.aiPanelMode = .collapsed }
+            .onTapGesture { reader.collapseAiPanelKeepingDraft() }
     }
 
     // MARK: Side rail (floating rounded card, small gap to the app top)
@@ -92,9 +92,10 @@ public struct AiPanelView: View {
     /// clicking outside the panel.
     private func floatingControls(for mode: AiPanelMode) -> some View {
         HStack(spacing: 6) {
+            // 顺序在两种位置下保持完全一致：历史 → 新建会话 → 换位置。
             historyButton
+            newConversationButton
             if mode == .bottom {
-                newConversationButton
                 floatingButton("arrow.up.right", l10n.t("移到右侧"), id: "ai.dock") {
                     reader.aiPanelMode = .side
                 }
@@ -102,7 +103,6 @@ public struct AiPanelView: View {
                 floatingButton("arrow.down.left", l10n.t("移回中间"), id: "ai.undock") {
                     reader.aiPanelMode = .bottom
                 }
-                newConversationButton
             }
         }
         .padding(.top, 12)
@@ -211,13 +211,17 @@ public struct AiPanelView: View {
                     }
                 }
             }
-            HStack(spacing: 8) {
-                TextField(l10n.t("继续提问…"), text: $draft, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(Lumora.Typo.body)
-                    .lineLimit(1...4)
-                    .focused($focused)
-                    .onSubmit(send)
+            HStack(alignment: .bottom, spacing: 8) {
+                AiComposerField(text: Binding(get: { reader.aiDraft },
+                                              set: { reader.aiDraft = $0 }),
+                                placeholder: l10n.t("继续提问…（Shift+Enter 换行）"),
+                                fontSize: 14, minLines: 1, maxLines: 6,
+                                visibleLines: $composerLines,
+                                onSubmit: send,
+                                onPasteImage: { data in reader.attachImage(data, label: l10n.t("粘贴的图片")) },
+                                onPasteFiles: { urls in urls.forEach { reader.attachFile($0) } })
+                    .frame(height: max(22, CGFloat(min(max(composerLines, 1), 6))
+                                       * AiComposerField.lineHeight(fontSize: 14) + 6))
                 Button(action: send) {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 12, weight: .bold))
@@ -236,7 +240,7 @@ public struct AiPanelView: View {
     }
 
     private var canSend: Bool {
-        !draft.trimmingCharacters(in: .whitespaces).isEmpty || !reader.quotedInks.isEmpty
+        !reader.aiDraft.trimmingCharacters(in: .whitespaces).isEmpty || !reader.quotedInks.isEmpty
     }
 
     /// 引用小胶囊：缩略图 + 引用内容的开头（不是页码）。
@@ -278,14 +282,14 @@ public struct AiPanelView: View {
     }
 
     private func send() {
-        let q = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = reader.aiDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let quotes = reader.quotedInks
         guard !q.isEmpty || !quotes.isEmpty else { return }
         // 关键修复：把引用一并送进 AI，之前这里丢了 quotes，
         // 所以「Ask GPT」只带了个页码，模型根本看不到选中的内容。
         reader.sendAiMessage(q, quotes: quotes)
         reader.clearQuotes()
-        draft = ""
+        reader.aiDraft = ""
     }
 }
 
