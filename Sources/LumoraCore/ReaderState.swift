@@ -1759,7 +1759,7 @@ public final class ReaderState {
                                    model: AIService.shared.chatModel)
                 aiStage = .idle
             } catch {
-                let msg = acc.isEmpty ? "(AI 调用失败：\(error))" : acc
+                let msg = acc.isEmpty ? AIService.friendlyMessage(for: error) : acc
                 Self.updateMessage(convID: convID, id: assistantID, content: msg, model: nil)
                 aiStage = .idle
             }

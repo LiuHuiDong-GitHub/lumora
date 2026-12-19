@@ -221,12 +221,13 @@ final class ReasoningModeTests: XCTestCase {
 
     func testHeavyQuestionGetsMoreThinkingInAutoMode() {
         let service = AIService.shared
-        XCTAssertEqual(service.reasoningEffort(for: "什么是反馈", mode: .auto), "minimal",
-                       "简单定义类问题应当直答（首字更快）")
+        XCTAssertEqual(service.reasoningEffort(for: "什么是反馈", mode: .auto), "low",
+                       "简单定义类问题用 low：和 minimal 一样快但不会被网关吞掉回答")
         XCTAssertEqual(service.reasoningEffort(for: "请证明稳定性判据并推导传递函数", mode: .auto),
                        "medium", "需要推导的问题才多花时间想")
         XCTAssertEqual(service.reasoningEffort(for: "什么是反馈", mode: .alwaysOn), "high")
-        XCTAssertEqual(service.reasoningEffort(for: "请证明定理", mode: .alwaysOff), "minimal")
+        XCTAssertNil(service.reasoningEffort(for: "请证明定理", mode: .alwaysOff),
+                     "「直接回答」= 不带思考参数（实测 minimal 会返回空回答）")
     }
 
     func testHedgeGateLetsExactlyOneWinnerThrough() {

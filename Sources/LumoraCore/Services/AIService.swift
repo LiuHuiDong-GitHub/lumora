@@ -12,7 +12,107 @@ import Observation
 /// Electronic (text-layer) PDFs never touch the outline model.
 public final class AIService {
     public static let shared = AIService()
-    private init() {}
+    private init() { loadConfig() }
+
+    // MARK: 可配置通道
+
+    /// 网关是第三方中转，会整片挂掉（503 `proxy_unavailable`）。
+    /// 所以地址 / Key / 模型都必须能被改：设置面板写 UserDefaults，
+    /// 环境变量优先级更高（`LUMORA_AI_URL` / `LUMORA_AI_KEY` / `LUMORA_AI_MODEL` /
+    /// `LUMORA_AI_FALLBACK`），便于换一条通道立刻自救。
+    public enum ConfigKeys {
+        public static let chatURL = "lumora.ai.chatURL"
+        public static let apiKey = "lumora.ai.apiKey"
+        public static let model = "lumora.ai.model"
+        public static let fallbacks = "lumora.ai.fallbacks"
+        public static let deepseekURL = "lumora.ai.deepseekURL"
+        public static let deepseekKey = "lumora.ai.deepseekKey"
+        public static let deepseekModel = "lumora.ai.deepseekModel"
+    }
+
+    public func loadConfig() {
+        let defaults = UserDefaults.standard
+        let env = ProcessInfo.processInfo.environment
+
+        func pick(_ envKey: String, _ storeKey: String) -> String? {
+            if let v = env[envKey], !v.isEmpty { return v }
+            if let v = defaults.string(forKey: storeKey), !v.isEmpty { return v }
+            return nil
+        }
+
+        if let v = pick("LUMORA_AI_URL", ConfigKeys.chatURL) { gpt.chatURL = v }
+        if let v = pick("LUMORA_AI_KEY", ConfigKeys.apiKey) { gpt.apiKey = v }
+        if let v = pick("LUMORA_AI_MODEL", ConfigKeys.model) { gpt.model = v }
+        if let v = env["LUMORA_AI_FALLBACK"], !v.isEmpty {
+            gptFallbacks = v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+        } else if let v = defaults.string(forKey: ConfigKeys.fallbacks), !v.isEmpty {
+            gptFallbacks = v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+        }
+        if let v = pick("LUMORA_DEEPSEEK_URL", ConfigKeys.deepseekURL) { deepseek.chatURL = v }
+        if let v = pick("LUMORA_DEEPSEEK_KEY", ConfigKeys.deepseekKey) { deepseek.apiKey = v }
+        if let v = pick("LUMORA_DEEPSEEK_MODEL", ConfigKeys.deepseekModel) { deepseek.model = v }
+    }
+
+    public func saveConfig() {
+        let defaults = UserDefaults.standard
+        defaults.set(gpt.chatURL, forKey: ConfigKeys.chatURL)
+        defaults.set(gpt.apiKey, forKey: ConfigKeys.apiKey)
+        defaults.set(gpt.model, forKey: ConfigKeys.model)
+        defaults.set(gptFallbacks.joined(separator: ","), forKey: ConfigKeys.fallbacks)
+        defaults.set(deepseek.chatURL, forKey: ConfigKeys.deepseekURL)
+        defaults.set(deepseek.apiKey, forKey: ConfigKeys.deepseekKey)
+        defaults.set(deepseek.model, forKey: ConfigKeys.deepseekModel)
+    }
+
+    /// 诊断用：当前候选通道顺序（含主 / 备）。
+    public var debugCandidateOrder: [String] { candidateModels() }
+
+    /// 探测每个通道当前是否真的可用（设置面板的「测试通道」用）。
+    public struct ProbeResult: Sendable, Identifiable {
+        public var id: String { model }
+        public let model: String
+        public let ok: Bool
+        public let detail: String
+    }
+
+    public func probeChannels() async -> [ProbeResult] {
+        var results: [ProbeResult] = []
+        for model in ([gpt.model] + gptFallbacks) {
+            results.append(await probe(provider(forModel: model)))
+        }
+        return results
+    }
+
+    private func probe(_ provider: Provider) async -> ProbeResult {
+        guard !provider.apiKey.isEmpty, let url = provider.endpoint() else {
+            return ProbeResult(model: provider.model, ok: false, detail: "地址或 Key 未配置")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 25
+        req.setValue("Bearer \(provider.apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "model": provider.model,
+            "messages": [["role": "user", "content": "ping"]],
+            "max_completion_tokens": 8
+        ])
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            if (200...299).contains(code) {
+                return ProbeResult(model: provider.model, ok: true, detail: "可用")
+            }
+            let body = String(data: data, encoding: .utf8) ?? ""
+            return ProbeResult(model: provider.model, ok: false,
+                               detail: Self.friendlyMessage(for: AIError.http(code, body)))
+        } catch {
+            return ProbeResult(model: provider.model, ok: false,
+                               detail: Self.friendlyMessage(for: error))
+        }
+    }
 
     // MARK: Providers
 
@@ -65,11 +165,29 @@ public final class AIService {
         case noModel(String)
         case http(Int, String)
         case cancelled
+        /// HTTP 200 但流里一个字都没有：网关把回答吞了（实测某些参数组合会这样）。
+        /// 必须当失败处理，否则用户会盯着空白气泡。
+        case emptyResponse(String)
+
+        /// 上游账号池耗尽 / 限流 / 5xx 都是**临时性**的，值得退避重试；
+        /// 鉴权失败和参数错误重试只会白等。
+        public var isRetryable: Bool {
+            switch self {
+            case let .http(code, body):
+                if body.contains("proxy_unavailable")
+                    || body.contains("All accounts are currently unavailable") { return true }
+                return code == 429 || (500...599).contains(code)
+            case .noModel: return true
+            case .emptyResponse: return true
+            case .cancelled: return false
+            }
+        }
         public var description: String {
             switch self {
             case .noModel(let m): return "无可用模型（最后一次：\(m)）"
             case .http(let code, let msg): return "HTTP \(code)：\(msg.prefix(120))"
             case .cancelled: return "已取消"
+            case .emptyResponse(let m): return "模型 \(m) 返回了空回答"
             }
         }
     }
@@ -149,17 +267,20 @@ public final class AIService {
     func reasoningEffort(for prompt: String, mode: ReasoningMode) -> String? {
         switch mode {
         case .alwaysOff:
-            return "minimal"
+            // 实测：网关收到 `minimal` 会返回**空回答**（completion_tokens=0，只有 role delta）。
+            // 所以「直接回答」= 干脆不带这个字段，这是实测最稳的路径。
+            return nil
         case .alwaysOn:
             return "high"
         case .auto:
-            // 需要推导/证明/计算/对比的问题才值得多花时间想。
+            // 需要推导/证明/计算/对比的问题才值得多花时间想；
+            // 其余用 `low`——它和 minimal 一样快，但不会触发空回答。
             let heavyMarkers = ["证明", "推导", "为什么", "为何", "计算", "求解", "步骤",
                                 "对比", "区别", "分析", "定理", "引理", "优化", "设计",
-                                "prove", "derive", "why", "compute", "derive", "compare"]
+                                "prove", "derive", "why", "compute", "compare"]
             let looksHeavy = heavyMarkers.contains { prompt.contains($0) }
             let looksLong = prompt.count > 260
-            return (looksHeavy || looksLong) ? "medium" : "minimal"
+            return (looksHeavy || looksLong) ? "medium" : "low"
         }
     }
 
@@ -211,41 +332,37 @@ public final class AIService {
             let task = Task { [weak self] in
                 guard let self else { continuation.finish(); return }
                 let models = self.candidateModels()
-                let gate = HedgeGate()
                 let errorBox = ErrorBox()
 
-                let primary = self.provider(forModel: models[0])
-                let backup: Provider? = models.count > 1 ? self.provider(forModel: models[1]) : nil
-
-                // 主路
-                let primaryWorker = Task { () -> Bool in
-                    await self.drain(primary, id: 0, prompt: prompt, mode: mode,
-                                     gate: gate, errorBox: errorBox,
-                                     continuation: continuation)
-                }
-
-                // 备胎：首 token 竞速计时器
-                var backupWorker: Task<Bool, Never>?
-                if let backup {
-                    backupWorker = Task { () -> Bool in
-                        try? await Task.sleep(for: .seconds(2.0))
-                        guard !Task.isCancelled, !gate.decided else { return false }
-                        return await self.drain(backup, id: 1, prompt: prompt, mode: mode,
-                                                gate: gate, errorBox: errorBox,
-                                                continuation: continuation)
+                // 按「主路 + 次选」的顺序组装尝试（多于两个模型的余量忽略：
+                // 两道防线已经覆盖绝大多数上游故障，再叠加只会放大请求量）。
+                var attempts: [(HedgeGate) async -> Bool] = []
+                for (index, model) in models.prefix(2).enumerated() {
+                    let provider = self.provider(forModel: model)
+                    // 主路：网络失败立刻让位（不白等）；备胎：最后防线，允许退避重试扛抖动。
+                    // 空回答的降级重试在 drain 内部做，两路都享受。
+                    let retries = index == 0 ? 0 : 2
+                    attempts.append { gate in
+                        await self.drain(provider, id: index, prompt: prompt, mode: mode,
+                                         maxRetries: retries,
+                                         gate: gate, errorBox: errorBox,
+                                         continuation: continuation)
                     }
                 }
 
-                let primaryOK = await primaryWorker.value
-                backupWorker?.cancel()
-                let backupOK = (await backupWorker?.value) ?? false
+                let winner = await HedgeRunner.run(attempts: attempts)
 
-                if primaryOK {
-                    self.markPrimaryHealthy()
-                    continuation.finish()
-                } else if backupOK {
-                    // 主路没能在竞速里出字：短暂冷却，下次优先走备胎。
-                    self.markPrimaryDown(20)
+                // 注意：winner 是**候选顺序里的下标**，冷却期内 models[0] 可能是备用模型。
+                // 因此必须按「实际赢的模型是不是主模型」来判断健康状态，
+                // 否则冷却期里备用模型赢了也会被当成主通道恢复，形成反复失败的循环。
+                if let winner, models.indices.contains(winner) {
+                    if models[winner] == self.gpt.model {
+                        self.markPrimaryHealthy()
+                    } else {
+                        // 主模型这轮没能出字（账号池耗尽 / 排队超时）：进入递增冷却，
+                        // 冷却期内下一次直接优先走备用通道，不浪费一次失败。
+                        self.markPrimaryDown(backoffBase: 20)
+                    }
                     continuation.finish()
                 } else {
                     continuation.finish(throwing: errorBox.last
@@ -263,28 +380,55 @@ public final class AIService {
     }
 
     /// 消费一路流：只有抢到竞速资格的才能往 UI 写，其余静默丢弃。
+    ///
+    /// `maxRetries` 只给**最后一道防线**用：上游账号池会间歇性抖动
+    /// （同一模型一会儿 200 一会儿 503），退避重试能把这种情况兜住；
+    /// 主路不重试，失败就立刻让位给备用通道，避免用户多等一个来回。
     private func drain(_ provider: Provider,
                        id: Int,
                        prompt: String,
                        mode: ReasoningMode,
+                       maxRetries: Int = 0,
                        gate: HedgeGate,
                        errorBox: ErrorBox,
                        continuation: AsyncThrowingStream<String, Error>.Continuation) async -> Bool {
-        var produced = false
-        do {
-            try await streamOnce(provider: provider, system: Self.systemPrompt,
-                                 user: prompt, mode: mode) { delta in
-                guard !Task.isCancelled else { return }
-                if gate.tryClaim(id) {
-                    produced = true
-                    continuation.yield(delta)
+        var attempt = 0
+        var emptyAttempt = 0
+        var currentMode = mode
+        while true {
+            var produced = false
+            do {
+                try await streamOnce(provider: provider, system: Self.systemPrompt,
+                                     user: prompt, mode: currentMode) { delta in
+                    guard !Task.isCancelled else { return }
+                    if gate.tryClaim(id) {
+                        produced = true
+                        continuation.yield(delta)
+                    }
                 }
+                if produced { return true }
+
+                // 流正常结束却一个字都没有：当作失败，绝不能当成「回答完了」。
+                // 重试时降级为「不带思考参数」——这是实测最不容易被吞的形态。
+                errorBox.last = AIError.emptyResponse(provider.model)
+                guard !Task.isCancelled, emptyAttempt < 1 else { return false }
+                emptyAttempt += 1
+                currentMode = .alwaysOff
+                FileHandle.standardError.write(
+                    Data("[AI] \(provider.model) 空回答，降级后重试\n".utf8))
+                try? await Task.sleep(for: .milliseconds(200))
+                continue
+            } catch {
+                errorBox.last = error
+                // 已经吐过字就不能重来，否则用户会看到重复内容。
+                if produced || Task.isCancelled || attempt >= maxRetries { return false }
+                guard (error as? AIError)?.isRetryable ?? false else { return false }
+                attempt += 1
+                FileHandle.standardError.write(
+                    Data("[AI] \(provider.model) 第 \(attempt) 次重试\n".utf8))
+                try? await Task.sleep(for: .milliseconds(400 * attempt))
             }
-        } catch {
-            errorBox.last = error
-            return false
         }
-        return produced
     }
 
     /// 503 / 429 / 5xx mean the channel is out of capacity (transient), which is
@@ -298,16 +442,24 @@ public final class AIService {
 
     private let availabilityLock = NSLock()
     private var primaryDownUntil: Date?
+    /// 主路连续失败次数：用来做**指数退避**。
+    /// 账号池耗尽往往持续几分钟，失败一次只冷却 20 秒会让每轮都白试一遍。
+    private var primaryFailureStreak = 0
 
-    private func markPrimaryDown(_ seconds: TimeInterval) {
+    private func markPrimaryDown(backoffBase seconds: TimeInterval) {
         availabilityLock.lock()
-        primaryDownUntil = Date().addingTimeInterval(seconds)
+        primaryFailureStreak += 1
+        let backoff = min(seconds * pow(2, Double(primaryFailureStreak - 1)), 600)
+        primaryDownUntil = Date().addingTimeInterval(backoff)
         availabilityLock.unlock()
+        FileHandle.standardError.write(
+            Data("[AI] 主通道冷却 \(Int(backoff))s（连续失败 \(primaryFailureStreak) 次）\n".utf8))
     }
 
     private func markPrimaryHealthy() {
         availabilityLock.lock()
         primaryDownUntil = nil
+        primaryFailureStreak = 0
         availabilityLock.unlock()
     }
 
@@ -331,6 +483,44 @@ public final class AIService {
     }
 
     /// 固定前缀（越短越省 prefill；服务端也能对它有更好的缓存命中）。
+    /// 给用户看的错误说明：区分「账号池耗尽」「鉴权失败」「网络」，
+    /// 而不是把网关的原始 JSON 甩到对话框里。
+    public static func friendlyMessage(for error: Error) -> String {
+        if let aiError = error as? AIError {
+            switch aiError {
+            case let .http(code, body):
+                if body.contains("proxy_unavailable") || body.contains("All accounts are currently unavailable") {
+                    return "大模型通道暂时全部不可用（上游账号池耗尽）。已尝试自动切换备用通道；"
+                        + "请稍等 1–2 分钟再问，或到设置里换一个 API 地址/Key。"
+                }
+                if code == 401 || code == 403 {
+                    return "API Key 无效或没有权限（HTTP \(code)）。请到设置里检查 Key。"
+                }
+                if code == 429 {
+                    return "请求太频繁被限流（HTTP 429），请稍后重试。"
+                }
+                if (500...599).contains(code) {
+                    return "上游服务异常（HTTP \(code)），已自动重试备用通道；请稍后再试。"
+                }
+                return "AI 调用失败（HTTP \(code)）。"
+            case .noModel:
+                return "没有可用的模型通道，请检查网络或稍后重试。"
+            case .emptyResponse:
+                return "模型返回了空回答（已自动重试降级）。如果持续出现，请到设置里换一条接口地址或模型。"
+            case .cancelled:
+                return "已取消。"
+            }
+        }
+        let text = error.localizedDescription
+        if text.contains("timed out") || text.contains("超时") {
+            return "网络超时：请检查网络后重试。"
+        }
+        if text.contains("offline") || text.contains("Internet") {
+            return "当前没有网络连接。"
+        }
+        return "AI 调用失败：\(text)"
+    }
+
     static let systemPrompt = """
     你是中文学习助手。直接给准确、简洁的结论；用 Markdown（小标题/要点）；
     公式用 LaTeX：行内 \\( ... \\)，独立 \\[ ... \\]。
@@ -694,18 +884,18 @@ public final class AIService {
 
 
 /// 首 token 竞速的仲裁：谁先吐出第一个字，谁就是这一轮的唯一输出源。
-final class HedgeGate: @unchecked Sendable {
+public final class HedgeGate: @unchecked Sendable {
     private let lock = NSLock()
     private var winner: Int?
 
-    func tryClaim(_ id: Int) -> Bool {
+    public func tryClaim(_ id: Int) -> Bool {
         lock.lock(); defer { lock.unlock() }
         if let winner { return winner == id }
         winner = id
         return true
     }
 
-    var decided: Bool {
+    public var decided: Bool {
         lock.lock(); defer { lock.unlock() }
         return winner != nil
     }
