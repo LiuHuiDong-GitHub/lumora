@@ -97,7 +97,9 @@ struct MarkdownMessageRow: View {
             .frame(maxWidth: .infinity, alignment: .trailing)
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                if isStreamingThis {
+                if isStreamingThis && message.content.isEmpty {
+                    ThinkingIndicator()
+                } else if isStreamingThis {
                     // Cheap, smooth path while tokens arrive.
                     HStack(alignment: .firstTextBaseline, spacing: 0) {
                         Text(message.content.isEmpty ? " " : message.content)
@@ -170,8 +172,17 @@ struct MarkdownMessageRow: View {
     private var actionRow: some View {
         HStack(spacing: 12) {
             actionButton("doc.on.doc", "复制") { copy() }
-            actionButton("square.and.arrow.up", "分享") { share() }
+            // ChatGPT 式的「生成链接」：写一份自包含 HTML 快照并复制 file:// 链接。
+            actionButton("link", "生成分享链接") { makeShareLink() }
+            // 「下载当前」：把这条问答存成 Markdown。
+            actionButton("arrow.down.circle", "下载这条回答") { download() }
             Spacer()
+            if let stageHint = shareHint {
+                Text(stageHint)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Color.accentColor)
+                    .transition(.opacity)
+            }
             if let model = message.model {
                 Text(model).font(.system(size: 9)).foregroundStyle(.tertiary)
             }
@@ -200,14 +211,60 @@ struct MarkdownMessageRow: View {
         #endif
     }
 
-    private func share() {
+    /// 生成本地自包含 HTML 快照 → 复制 `file://` 链接（ChatGPT「分享」的本地等价物）。
+    private func makeShareLink() {
+        let book = reader.pdfInfo.fileName.isEmpty ? "Lumora" : reader.pdfInfo.fileName
+        do {
+            let url = try AiExportService.shareHTML(question: questionText,
+                                                    message: message,
+                                                    bookTitle: book)
+            #if canImport(AppKit)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(url.absoluteString, forType: .string)
+            #endif
+            flashHint(l10n.t("链接已复制"))
+        } catch {
+            flashHint(l10n.t("生成链接失败"))
+        }
+    }
+
+    /// 下载当前这条回答（Markdown）。
+    private func download() {
         #if canImport(AppKit)
-        guard let window = NSApp.keyWindow, let view = window.contentView else { return }
-        let picker = NSSharingServicePicker(items: [message.content])
-        picker.show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
-        #else
-        copy()
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.init(filenameExtension: "md") ?? .plainText]
+        let stem = AiExportService.safeFileStem(questionText)
+        panel.nameFieldStringValue = "\(stem).md"
+        panel.begin { result in
+            guard result == .OK, let url = panel.url else { return }
+            let book = reader.pdfInfo.fileName.isEmpty ? "Lumora" : reader.pdfInfo.fileName
+            let md = AiExportService.markdown(question: questionText, message: message,
+                                              bookTitle: book)
+            try? md.write(to: url, atomically: true, encoding: .utf8)
+        }
         #endif
+    }
+
+    /// 这条回答对应的问题（会话里最近的一条用户消息）。
+    private var questionText: String {
+        let messages = reader.currentConversation()?.messages ?? []
+        if let idx = messages.firstIndex(where: { $0.id == message.id }) {
+            for i in stride(from: idx - 1, through: 0, by: -1)
+            where messages[i].role == .user {
+                return messages[i].content
+            }
+        }
+        return String(message.content.prefix(24))
+    }
+
+    @State private var shareHint: String?
+
+    private func flashHint(_ text: String) {
+        shareHint = text
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1600))
+            if shareHint == text { shareHint = nil }
+        }
     }
 }
 
@@ -636,6 +693,42 @@ public struct MarkdownView: View {
                 cell.trimmingCharacters(in: .whitespaces)
                     .replacingOccurrences(of: "^:?-{3,}:?$", with: "", options: .regularExpression)
             }
+    }
+}
+
+/// 回答阶段指示器：按下发送后立刻出现，让等待有明确语义
+/// （检索本书 → 思考 → 开始出字）。
+struct ThinkingIndicator: View {
+    @Environment(ReaderState.self) private var reader
+    @ObservedObject private var l10n = L10n.shared
+    @State private var phase = 0
+    private let timer = Timer.publish(every: 0.45, on: .main, in: .common).autoconnect()
+
+    private var text: String {
+        switch reader.aiStage {
+        case .retrieving: return l10n.t("正在检索本书相关内容…")
+        case .thinking, .answering: return l10n.t("正在思考…")
+        case .idle: return l10n.t("准备回答…")
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            HStack(spacing: 3) {
+                ForEach(0..<3, id: \.self) { i in
+                    Circle()
+                        .fill(Color.secondary)
+                        .frame(width: 4, height: 4)
+                        .opacity(phase % 3 == i ? 0.95 : 0.28)
+                }
+            }
+            .onReceive(timer) { _ in phase &+= 1 }
+
+            Text(text)
+                .font(.system(size: 12.5))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
     }
 }
 

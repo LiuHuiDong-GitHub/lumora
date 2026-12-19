@@ -85,6 +85,8 @@ public final class ReaderState {
     /// Paragraph/page chunks covering the whole book, used as AI context on
     /// demand (Q&A, quizzes, section knowledge) and persisted in `.lumora`.
     public private(set) var pdfChunks: [PDFChunk] = []
+    /// Agent 规划出的结构化知识层（概念 / 公式 / 章节树）。
+    public private(set) var knowledgeMap: KnowledgeMap?
     public private(set) var isRagIndexing = false
     public private(set) var ragIndexProgress: Double = 0
     private var ragTask: Task<Void, Never>?
@@ -113,6 +115,21 @@ public final class ReaderState {
     public var isRecording = false
     /// 正在按住空格做语音识别（驱动胶囊的放大动画与「悬停截图」采集）。
     public var isVoiceCapturing = false
+
+    /// 回答的阶段（ChatGPT 的 Thinking 指示器就是靠它）。
+    /// 用户按下发送后**立刻**有可见反馈，而不是空等首字。
+    public enum AiStage: Equatable {
+        case idle
+        case retrieving   // 检索本书片段 / OCR 当前页
+        case thinking     // 已发出请求，等第一个 token
+        case answering    // 正在流式作答
+    }
+    public var aiStage: AiStage = .idle
+
+    /// 思考模式（自适应 / 深度 / 直答）。改动立即同步给服务层。
+    public var reasoningMode: AIService.ReasoningMode = .auto {
+        didSet { AIService.shared.reasoningMode = reasoningMode }
+    }
     /// 空格「按住判定」的延时任务（点一下只展开输入框，按住才录音）。
     @ObservationIgnored public var spaceHoldTask: Task<Void, Never>?
 
@@ -170,6 +187,7 @@ public final class ReaderState {
         ocrTextByPage = [:]; isOcrIndexing = false; ocrIndexProgress = 0
         ocrIndexToken?.cancel(); ocrIndexToken = nil
         pdfChunks = []; isRagIndexing = false; ragIndexProgress = 0
+        knowledgeMap = nil
         ragTask?.cancel(); ragTask = nil
         aiPanelMode = .collapsed
         conversations = []; currentConversationID = nil
@@ -1056,6 +1074,9 @@ public final class ReaderState {
                 s.pdfChunks = chunks
                 s.isRagIndexing = false
                 s.ragIndexProgress = 1
+                // 分块一就绪就把结构化知识层建好（本地、毫秒级），
+                // 之后每次提问的检索都能用上章节树与概念图。
+                s.rebuildKnowledgeMap()
                 if !chunks.isEmpty { s.isDirty = true }   // persist to .lumora
             }
         }
@@ -1070,7 +1091,14 @@ public final class ReaderState {
     /// This is what AI Q&A, quiz generation and section knowledge call to pull
     /// the most relevant passages on demand — the app's “RAG read”.
     public func ragSearch(_ query: String, limit: Int = 5) -> [PDFChunk] {
-        Self.ragSearch(in: pdfChunks, query: query, limit: limit)
+        KnowledgeAugmentedRetriever.search(query, chunks: pdfChunks,
+                                          map: knowledgeMap, limit: limit)
+    }
+
+    /// 重建知识层（RAG 索引完成 / 加载 .lumora 后调用）。
+    public func rebuildKnowledgeMap() {
+        guard !pdfChunks.isEmpty else { knowledgeMap = nil; return }
+        knowledgeMap = KnowledgeMapBuilder.build(from: pdfChunks, outline: outline)
     }
 
     static func ragSearch(in chunks: [PDFChunk], query: String, limit: Int) -> [PDFChunk] {
@@ -1667,6 +1695,7 @@ public final class ReaderState {
         isDirty = true
         isAiStreaming = true
         streamingMessageID = assistantID
+        aiStage = .retrieving
 
         // 送进模型的上下文 = 引用内容 + （提问里没提页码时）当前页正文。
         // 扫描书没有文本层时，会退回 OCR 缓存；都没有就留空，由 Vision 兜底。
@@ -1688,9 +1717,10 @@ public final class ReaderState {
         // Vision so figures become retrievable context (fire-and-forget; parsed
         // results persist into .lumora and feed subsequent questions).
         visionParseVisuals(on: currentPage)
-        // Pull the most relevant book passages (RAG) to ground the answer.
+        // Pull the most relevant book passages (混合检索：BM25 + 向量，RRF 融合).
         let ragSnippets = ragSearch(trimmed, limit: 5)
             .map { "【\($0.section) · 第 \($0.pageNumber) 页】\($0.effectiveText)" }
+        aiStage = .thinking
         let stream = AIService.shared.streamReply(to: trimmed, context: aiContext,
                                                   ragSnippets: ragSnippets)
 
@@ -1706,23 +1736,32 @@ public final class ReaderState {
                     isAiStreaming = false
                     streamingMessageID = nil
                 }
+                if self.aiStage != .idle { self.aiStage = .idle }
                 aiStreamCancel = nil
             }
             do {
                 for try await delta in stream {
                     guard self.pdfInfo.fileURL == boundURL else { return }
+                    let isFirstToken = acc.isEmpty
                     acc += delta
-                    // Throttle UI updates to ~30fps to keep rendering smooth.
-                    if Date().timeIntervalSince(flushAt) > 0.033 {
+                    // 第一个 token **立刻**上屏（首字延迟最影响观感），
+                    // 之后按 ~30fps 合并，既跟手又不会把主线程刷爆。
+                    if isFirstToken {
+                        aiStage = .answering
+                        flushAt = Date()
+                        Self.updateMessage(convID: convID, id: assistantID, content: acc, model: nil)
+                    } else if Date().timeIntervalSince(flushAt) > 0.033 {
                         flushAt = Date()
                         Self.updateMessage(convID: convID, id: assistantID, content: acc, model: nil)
                     }
                 }
                 Self.updateMessage(convID: convID, id: assistantID, content: acc,
                                    model: AIService.shared.chatModel)
+                aiStage = .idle
             } catch {
                 let msg = acc.isEmpty ? "(AI 调用失败：\(error))" : acc
                 Self.updateMessage(convID: convID, id: assistantID, content: msg, model: nil)
+                aiStage = .idle
             }
         }
     }
@@ -1847,10 +1886,12 @@ public final class ReaderState {
     /// 空格键（或点输入框）：展开输入框，让用户直接打字。
     public func openAiComposer() {
         if aiPanelMode == .collapsed { aiPanelMode = .input }
+        AIService.shared.prewarm()
     }
 
     /// 点底部搜索框：从**上次收缩的位置**展开（右侧还是中间）。
     public func reopenAiPanelAtPreferredPlace() {
+        AIService.shared.prewarm()
         let target = aiPanelPreferredMode
         aiPanelMode = (target == .side || target == .bottom) ? target : .bottom
     }
@@ -1964,6 +2005,7 @@ public final class ReaderState {
             outline: outline, ocrTextByPage: [:],
             annotations: annotations, notes: notes, bookmarks: bookmarks,
             aiConversations: conversations, chunks: pdfChunks,
+            knowledgeMap: knowledgeMap,
             notePanelFrame: notePanelFrame,
             createdAt: now, updatedAt: now)
     }
@@ -1979,6 +2021,8 @@ public final class ReaderState {
         currentConversationID = conversations.max(by: { $0.updatedAt < $1.updatedAt })?.id
         quotedInks = []
         pdfChunks = file.chunks ?? []
+        knowledgeMap = file.knowledgeMap
+        if knowledgeMap == nil, !pdfChunks.isEmpty { rebuildKnowledgeMap() }
         if let frame = file.notePanelFrame { notePanelFrame = frame }
         isDirty = false
         updateOutlineMarkers()

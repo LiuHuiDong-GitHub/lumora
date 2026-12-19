@@ -161,6 +161,22 @@ public struct BottomSearchBarView: View {
                 .buttonStyle(.plain)
                 .hoverTipOnce(l10n.t("添加图片或附件（也可直接粘贴 / 拖入）"), id: "bottom.attach")
 
+                Button {
+                    reader.reasoningMode = reader.reasoningMode.next
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: reader.reasoningMode.symbol)
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(reader.reasoningMode.label)
+                            .font(.system(size: 10))
+                    }
+                    .foregroundStyle(reader.reasoningMode == .alwaysOn
+                                     ? Color.accentColor : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .hoverTipOnce(l10n.t("思考模式：自动 / 深度 / 直答（点一下切换）"),
+                              id: "bottom.reasoning")
+
                 Spacer()
 
                 if visibleLines >= 6 {

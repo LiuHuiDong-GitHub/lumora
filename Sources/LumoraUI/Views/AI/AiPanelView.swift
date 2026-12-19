@@ -211,6 +211,29 @@ public struct AiPanelView: View {
                     }
                 }
             }
+            HStack(spacing: 8) {
+                Button {
+                    reader.reasoningMode = reader.reasoningMode.next
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: reader.reasoningMode.symbol)
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(reader.reasoningMode.label)
+                            .font(.system(size: 10))
+                    }
+                    .foregroundStyle(reader.reasoningMode == .alwaysOn
+                                     ? Color.accentColor : Color.secondary)
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Color.primary.opacity(0.05), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .hoverTipOnce(l10n.t("思考模式：自动 / 深度 / 直答（点一下切换）"),
+                              id: "ai.reasoning")
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 6)
+
             HStack(alignment: .bottom, spacing: 8) {
                 AiComposerField(text: Binding(get: { reader.aiDraft },
                                               set: { reader.aiDraft = $0 }),

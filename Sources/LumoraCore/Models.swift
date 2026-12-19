@@ -470,6 +470,9 @@ public struct LumoraNotesFile: Codable {
     /// Q&A, quiz generation and section knowledge. Optional for backward
     /// compatibility with older `.lumora` files (missing key → nil).
     public var chunks: [PDFChunk]?
+    /// Agent 规划出的结构化知识层（章节树 + 概念图 + 公式索引）。
+    /// Optional：旧文件没有这个键 → nil，行为不变。
+    public var knowledgeMap: KnowledgeMap?
     /// Size + position of the floating note panel, remembered per document so
     /// the panel reopens exactly as the user left it. Optional for backward
     /// compatibility with older `.lumora` files.
@@ -482,6 +485,7 @@ public struct LumoraNotesFile: Codable {
                 isScanned: Bool, outline: [OutlineItem], ocrTextByPage: [String: String],
                 annotations: [Annotation], notes: [Note], bookmarks: [Bookmark],
                 aiConversations: [AIConversation], chunks: [PDFChunk]? = nil,
+                knowledgeMap: KnowledgeMap? = nil,
                 notePanelFrame: NotePanelFrame? = nil,
                 createdAt: String, updatedAt: String) {
         self.schemaVersion = schemaVersion; self.appVersion = appVersion

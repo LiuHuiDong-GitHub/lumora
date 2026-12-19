@@ -74,16 +74,24 @@ public final class AIService {
         }
     }
 
+    /// 上下文预算：prompt 越长，服务端 prefill 越久、首字越晚。
+    /// ChatGPT 的首字手感很大程度来自「只喂必要材料」。
+    static let contextCharBudget = 2200
+    static let ragSnippetCharBudget = 600
+
     private func makePrompt(_ userText: String, _ context: String?, rag: [String]) -> String {
         var sections: [String] = []
         if let ctx = context, !ctx.isEmpty {
+            let trimmed = String(ctx.prefix(Self.contextCharBudget))
             sections.append("""
             用户正在阅读 PDF，并选中/标注了以下内容作为引用：
-            <<< \(ctx) >>>
+            <<< \(trimmed) >>>
             """)
         }
         if !rag.isEmpty {
-            let body = rag.joined(separator: "\n---\n")
+            let body = rag
+                .map { String($0.prefix(Self.ragSnippetCharBudget)) }
+                .joined(separator: "\n---\n")
             sections.append("""
             以下是本书中与问题最相关的原文片段（RAG 检索自全书）：
             <<<
@@ -101,10 +109,83 @@ public final class AIService {
         """
     }
 
+    /// 思考模式：ChatGPT 那种「简单问题秒答、复杂问题先想」的自适应。
+    public enum ReasoningMode: String, CaseIterable, Sendable {
+        case auto       // 按问题复杂度自动决定（默认）
+        case alwaysOn   // 强制深度思考
+        case alwaysOff  // 强制直答
+
+        public var label: String {
+            switch self {
+            case .auto: "自动思考"
+            case .alwaysOn: "深度思考"
+            case .alwaysOff: "直接回答"
+            }
+        }
+
+        public var symbol: String {
+            switch self {
+            case .auto: "sparkles"
+            case .alwaysOn: "brain"
+            case .alwaysOff: "bolt"
+            }
+        }
+
+        public var next: ReasoningMode {
+            switch self {
+            case .auto: .alwaysOn
+            case .alwaysOn: .alwaysOff
+            case .alwaysOff: .auto
+            }
+        }
+    }
+
+    /// 当前配置的思考模式（设置面板 / 面板开关会改它）。
+    public var reasoningMode: ReasoningMode = .auto
+
+    /// 把「思考强度」翻成网关认识的参数值。
+    /// gpt-5 系列用 `reasoning_effort`（minimal/low/medium/high），
+    /// 其他模型忽略即可。
+    func reasoningEffort(for prompt: String, mode: ReasoningMode) -> String? {
+        switch mode {
+        case .alwaysOff:
+            return "minimal"
+        case .alwaysOn:
+            return "high"
+        case .auto:
+            // 需要推导/证明/计算/对比的问题才值得多花时间想。
+            let heavyMarkers = ["证明", "推导", "为什么", "为何", "计算", "求解", "步骤",
+                                "对比", "区别", "分析", "定理", "引理", "优化", "设计",
+                                "prove", "derive", "why", "compute", "derive", "compare"]
+            let looksHeavy = heavyMarkers.contains { prompt.contains($0) }
+            let looksLong = prompt.count > 260
+            return (looksHeavy || looksLong) ? "medium" : "minimal"
+        }
+    }
+
+    /// 建立到网关的连接（DNS + TCP + TLS）。面板一展开就调用，
+    /// 把通常 100–300ms 的握手时间从「用户按下发送之后」挪到「用户还在打字的时候」。
+    public func prewarm() {
+        guard let url = gpt.endpoint(),
+              let hostURL = URL(string: "https://\(url.host ?? "")/") else { return }
+        var req = URLRequest(url: hostURL)
+        req.httpMethod = "HEAD"
+        req.timeoutInterval = 8
+        prewarmTask?.cancel()
+        prewarmTask = Task.detached(priority: .utility) {
+            _ = try? await URLSession.shared.data(for: req)
+        }
+    }
+
+    private var prewarmTask: Task<Void, Never>?
+
     /// Streaming reply for the AI panel (token-by-token, like ChatGPT).
     public func streamReply(to userText: String, context: String?,
-                            ragSnippets: [String] = []) -> AsyncThrowingStream<String, Error> {
-        streamChat(prompt: makePrompt(userText, context, rag: ragSnippets))
+                            ragSnippets: [String] = [],
+                            reasoning: ReasoningMode? = nil) -> AsyncThrowingStream<String, Error> {
+        let prompt = makePrompt(userText, context, rag: ragSnippets)
+        let mode = reasoning ?? reasoningMode
+        return streamChat(prompt: prompt, mode: mode)
     }
 
     /// One-shot completion (collects a stream). Kept for headless self-tests.
@@ -118,54 +199,92 @@ public final class AIService {
         }
     }
 
-    /// Streams a reply, starting with the configured `sol` model and silently
-    /// falling back through `gptFallbacks` (currently `terra`) if the primary
-    /// has no upstream capacity. The UI keeps showing `Sol`.
-    public func streamChat(prompt: String) -> AsyncThrowingStream<String, Error> {
+    /// 串行 fallback（旧实现）的替代：**首 token 竞速**。
+    ///
+    /// 主模型先发；2 秒内没有吐出第一个字，就并行拉起备用模型，
+    /// 谁的第一个 delta 先到就用谁、立刻取消另一路。
+    /// 这样「上游排队」不再变成用户面前的空白等待——
+    /// 这正是 ChatGPT 那种「几乎立刻开始出字」手感的关键一环。
+    public func streamChat(prompt: String,
+                           mode: ReasoningMode = .auto) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
-            let task = Task {
-                let primary = self.gpt.model
-                var lastError: Error = AIError.noModel("unknown")
-                for model in self.candidateModels() {
-                    if Task.isCancelled { break }
-                    var provider = self.gpt
-                    provider.model = model
-                    var produced = false
-                    do {
-                        try await self.streamOnce(
-                            provider: provider,
-                            system: Self.systemPrompt,
-                            user: prompt
-                        ) { delta in
-                            produced = true
-                            continuation.yield(delta)
-                        }
-                        if produced {
-                            if model == primary { self.markPrimaryHealthy() }
-                            continuation.finish()
-                            return
-                        }
-                        // Completed with no content → try next candidate.
-                        lastError = AIError.noModel("\(model): empty response")
-                    } catch {
-                        lastError = error
-                        FileHandle.standardError.write(Data("[AI fallback] \(model): \(error)\n".utf8))
-                        if model == primary, Self.isCapacityError(error) {
-                            // Sol's pool is drained — skip it briefly next time.
-                            self.markPrimaryDown(20)
-                        }
-                        if produced {
-                            // Partial answer already streamed; deliver what we have.
-                            continuation.finish()
-                            return
-                        }
-                        // Otherwise try the next model.
+            let task = Task { [weak self] in
+                guard let self else { continuation.finish(); return }
+                let models = self.candidateModels()
+                let gate = HedgeGate()
+                let errorBox = ErrorBox()
+
+                let primary = self.provider(forModel: models[0])
+                let backup: Provider? = models.count > 1 ? self.provider(forModel: models[1]) : nil
+
+                // 主路
+                let primaryWorker = Task { () -> Bool in
+                    await self.drain(primary, id: 0, prompt: prompt, mode: mode,
+                                     gate: gate, errorBox: errorBox,
+                                     continuation: continuation)
+                }
+
+                // 备胎：首 token 竞速计时器
+                var backupWorker: Task<Bool, Never>?
+                if let backup {
+                    backupWorker = Task { () -> Bool in
+                        try? await Task.sleep(for: .seconds(2.0))
+                        guard !Task.isCancelled, !gate.decided else { return false }
+                        return await self.drain(backup, id: 1, prompt: prompt, mode: mode,
+                                                gate: gate, errorBox: errorBox,
+                                                continuation: continuation)
                     }
                 }
-                continuation.finish(throwing: lastError)
+
+                let primaryOK = await primaryWorker.value
+                backupWorker?.cancel()
+                let backupOK = (await backupWorker?.value) ?? false
+
+                if primaryOK {
+                    self.markPrimaryHealthy()
+                    continuation.finish()
+                } else if backupOK {
+                    // 主路没能在竞速里出字：短暂冷却，下次优先走备胎。
+                    self.markPrimaryDown(20)
+                    continuation.finish()
+                } else {
+                    continuation.finish(throwing: errorBox.last
+                                        ?? AIError.noModel(models.joined(separator: ",")))
+                }
             }
             continuation.onTermination = { _ in task.cancel() }
         }
+    }
+
+    private func provider(forModel model: String) -> Provider {
+        var p = gpt
+        p.model = model
+        return p
+    }
+
+    /// 消费一路流：只有抢到竞速资格的才能往 UI 写，其余静默丢弃。
+    private func drain(_ provider: Provider,
+                       id: Int,
+                       prompt: String,
+                       mode: ReasoningMode,
+                       gate: HedgeGate,
+                       errorBox: ErrorBox,
+                       continuation: AsyncThrowingStream<String, Error>.Continuation) async -> Bool {
+        var produced = false
+        do {
+            try await streamOnce(provider: provider, system: Self.systemPrompt,
+                                 user: prompt, mode: mode) { delta in
+                guard !Task.isCancelled else { return }
+                if gate.tryClaim(id) {
+                    produced = true
+                    continuation.yield(delta)
+                }
+            }
+        } catch {
+            errorBox.last = error
+            return false
+        }
+        return produced
     }
 
     /// 503 / 429 / 5xx mean the channel is out of capacity (transient), which is
@@ -211,16 +330,17 @@ public final class AIService {
         return list.filter { seen.insert($0).inserted }
     }
 
+    /// 固定前缀（越短越省 prefill；服务端也能对它有更好的缓存命中）。
     static let systemPrompt = """
-    你是一位擅长解读书籍内容的中文学习助手。请直接给出准确、简洁的结论，避免冗长铺陈。
-    使用 Markdown 组织回答（小标题、要点列表、必要时代码块或引用）；
-    数学公式使用 LaTeX：行内 \\( ... \\)，独立公式 \\[ ... \\]。
+    你是中文学习助手。直接给准确、简洁的结论；用 Markdown（小标题/要点）；
+    公式用 LaTeX：行内 \\( ... \\)，独立 \\[ ... \\]。
     """
 
     /// Performs one streaming request. Returns when the stream completes.
     private func streamOnce(provider: Provider,
                             system: String,
                             user: String,
+                            mode: ReasoningMode = .auto,
                             onDelta: @escaping (String) -> Void) async throws {
         guard !provider.apiKey.isEmpty, let url = provider.endpoint() else {
             throw AIError.http(-1, "缺少 API Key 或地址")
@@ -242,9 +362,14 @@ public final class AIService {
         ]
         if provider.usesMaxCompletionTokens {
             body["max_completion_tokens"] = 4096
+            // 思考模式：简单问题 minimal（首字更快），复杂推导才抬到 medium/high。
+            if let effort = reasoningEffort(for: user, mode: mode) {
+                body["reasoning_effort"] = effort
+            }
         } else {
             body["max_tokens"] = 4096
             body["temperature"] = 0.3
+            if mode == .alwaysOn { body["enable_thinking"] = true }
         }
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
@@ -567,3 +692,32 @@ public final class AIService {
 }
 
 
+
+/// 首 token 竞速的仲裁：谁先吐出第一个字，谁就是这一轮的唯一输出源。
+final class HedgeGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var winner: Int?
+
+    func tryClaim(_ id: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if let winner { return winner == id }
+        winner = id
+        return true
+    }
+
+    var decided: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return winner != nil
+    }
+}
+
+/// 收集「所有路都失败」时的最后一个错误。
+final class ErrorBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Error?
+
+    var last: Error? {
+        get { lock.lock(); defer { lock.unlock() }; return value }
+        set { lock.lock(); value = newValue; lock.unlock() }
+    }
+}
